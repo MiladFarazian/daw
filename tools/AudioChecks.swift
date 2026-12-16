@@ -708,8 +708,10 @@ struct AudioChecks {
         try AudioExporter.render(tracks: [hotA, hotB], duration: 1.0, to: hotLimited, masterChain: true)
         let openPeak = try peakOf(hotOpen), limitedPeak = try peakOf(hotLimited)
         print(String(format: "   (limiter peak: open %.2f, limited %.2f)", openPeak, limitedPeak))
+        // Center pan law keeps two full-scale tracks near 1.13, not 1.6. The limiter
+        // still has to pull that sum down to about full scale.
         check("master limiter holds a hot mix near full scale",
-              openPeak > 1.2 && limitedPeak < 1.05 && limitedPeak > 0.5)
+              openPeak > 1.05 && limitedPeak < openPeak - 0.05 && limitedPeak < 1.02 && limitedPeak > 0.5)
 
         // AE) A wet mix can keep the reverb past the arrangement end.
         var wetTrack = shelfTrack
