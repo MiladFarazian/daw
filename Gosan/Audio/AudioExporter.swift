@@ -15,10 +15,15 @@ enum AudioExporter {
         }
     }
 
+    /// `masterChain` inserts the same master EQ and peak limiter the live engine plays through.
+    /// `tail` keeps rendering after `duration` so reverb and delay decay into the file.
     static func render(tracks: [Track], duration: TimeInterval, to url: URL,
                        from: TimeInterval = 0, aac: Bool = false, masterVolume: Float = 1.0,
+                       masterEQLow: Float = 0, masterEQMid: Float = 0, masterEQHigh: Float = 0,
+                       masterChain: Bool = false, tail: TimeInterval = 0,
                        sampleRate: Double = 44_100) throws {
-        let totalFrames = AVAudioFramePosition((duration * sampleRate).rounded(.up))
+        let renderDuration = duration + max(0, tail)
+        let totalFrames = AVAudioFramePosition((renderDuration * sampleRate).rounded(.up))
         guard totalFrames > 0,
               let renderFormat = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 2) else {
             throw ExportError.noContent
@@ -127,6 +132,28 @@ enum AudioExporter {
             }
         }
 
+        if masterChain {
+            let masterEQ = AVAudioUnitEQ(numberOfBands: 3)
+            let low = masterEQ.bands[0]
+            low.filterType = .lowShelf; low.frequency = 120; low.bypass = false; low.gain = masterEQLow
+            let mid = masterEQ.bands[1]
+            mid.filterType = .parametric; mid.frequency = 1000; mid.bandwidth = 1.0
+            mid.bypass = false; mid.gain = masterEQMid
+            let high = masterEQ.bands[2]
+            high.filterType = .highShelf; high.frequency = 8000; high.bypass = false; high.gain = masterEQHigh
+            let limiter = AVAudioUnitEffect(audioComponentDescription:
+                AudioComponentDescription(componentType: kAudioUnitType_Effect,
+                                          componentSubType: kAudioUnitSubType_PeakLimiter,
+                                          componentManufacturer: kAudioUnitManufacturer_Apple,
+                                          componentFlags: 0, componentFlagsMask: 0))
+            engine.attach(masterEQ)
+            engine.attach(limiter)
+            engine.disconnectNodeOutput(mainMixer)
+            engine.connect(mainMixer, to: masterEQ, format: renderFormat)
+            engine.connect(masterEQ, to: limiter, format: renderFormat)
+            engine.connect(limiter, to: engine.outputNode, format: renderFormat)
+        }
+
         try engine.enableManualRenderingMode(.offline, format: renderFormat,
                                              maximumFrameCount: 4096)
         try engine.start()
@@ -161,7 +188,8 @@ enum AudioExporter {
 
         // Render up to a target sample, writing each chunk. When automation is present,
         // step at ~control rate so envelopes are applied smoothly.
-        let autoStep: AVAudioFrameCount = automated.isEmpty ? buffer.frameCapacity : 2048
+        // ~6 ms at 44.1 kHz. A 10 ms fade has to be a ramp, not a held step.
+        let autoStep: AVAudioFrameCount = automated.isEmpty ? buffer.frameCapacity : 256
         func renderUpTo(_ target: AVAudioFramePosition) throws {
             while engine.manualRenderingSampleTime < target {
                 let cur = engine.manualRenderingSampleTime

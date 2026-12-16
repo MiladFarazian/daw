@@ -672,6 +672,59 @@ struct AudioChecks {
         print(String(format: "   (master 0.5/1.0 ratio: %.2f)", mvRatio))
         check("master volume scales the mixdown", mvRatio > 0.4 && mvRatio < 0.6)
 
+        // AC) Master EQ is in the bounce. A quiet 40 Hz tone sits fully under the 120 Hz low shelf.
+        let shelfURL = tmp.appendingPathComponent("gosan-shelf.wav")
+        try writeTone(to: shelfURL, freq: 40, seconds: 1.0, amplitude: 0.05)
+        let shelfAsset = AudioAsset(url: shelfURL, duration: 1.0, sampleRate: 44_100, peaks: [])
+        var shelfTrack = Track(name: "Shelf", colorIndex: 0)
+        shelfTrack.clips = [Clip(asset: shelfAsset, startTime: 0)]
+        let shelfFlat = tmp.appendingPathComponent("shelf-flat.wav")
+        let shelfBoost = tmp.appendingPathComponent("shelf-boost.wav")
+        try? FileManager.default.removeItem(at: shelfFlat)
+        try? FileManager.default.removeItem(at: shelfBoost)
+        try AudioExporter.render(tracks: [shelfTrack], duration: 1.0, to: shelfFlat, masterChain: true)
+        try AudioExporter.render(tracks: [shelfTrack], duration: 1.0, to: shelfBoost,
+                                 masterEQLow: 12, masterChain: true)
+        let shelfFlatRMS = try rms(shelfFlat, 0.1, 0.9)
+        let shelfBoostRMS = try rms(shelfBoost, 0.1, 0.9)
+        let shelfRatio = shelfFlatRMS > 0 ? shelfBoostRMS / shelfFlatRMS : 0
+        print(String(format: "   (master low shelf +12 dB ratio: %.2f)", shelfRatio))
+        check("master low shelf is in the bounce", shelfRatio > 2.5)
+
+        // AD) The peak limiter is on the master chain. Two hot tones sum past full scale
+        // without it, and the limiter holds the peak near full scale.
+        let hotURL = tmp.appendingPathComponent("gosan-hot.wav")
+        try writeTone(to: hotURL, freq: 440, seconds: 1.0, amplitude: 1.0)
+        let hotAsset = AudioAsset(url: hotURL, duration: 1.0, sampleRate: 44_100, peaks: [])
+        var hotA = Track(name: "Hot A", colorIndex: 0)
+        var hotB = Track(name: "Hot B", colorIndex: 1)
+        hotA.clips = [Clip(asset: hotAsset, startTime: 0)]
+        hotB.clips = [Clip(asset: hotAsset, startTime: 0)]
+        let hotOpen = tmp.appendingPathComponent("hot-open.wav")
+        let hotLimited = tmp.appendingPathComponent("hot-limited.wav")
+        try? FileManager.default.removeItem(at: hotOpen)
+        try? FileManager.default.removeItem(at: hotLimited)
+        try AudioExporter.render(tracks: [hotA, hotB], duration: 1.0, to: hotOpen)
+        try AudioExporter.render(tracks: [hotA, hotB], duration: 1.0, to: hotLimited, masterChain: true)
+        let openPeak = try peakOf(hotOpen), limitedPeak = try peakOf(hotLimited)
+        print(String(format: "   (limiter peak: open %.2f, limited %.2f)", openPeak, limitedPeak))
+        check("master limiter holds a hot mix near full scale",
+              openPeak > 1.2 && limitedPeak < 1.05 && limitedPeak > 0.5)
+
+        // AE) A wet mix can keep the reverb past the arrangement end.
+        var wetTrack = shelfTrack
+        wetTrack.reverb = 1
+        let wetCut = tmp.appendingPathComponent("wet-cut.wav")
+        let wetTail = tmp.appendingPathComponent("wet-tail.wav")
+        try? FileManager.default.removeItem(at: wetCut)
+        try? FileManager.default.removeItem(at: wetTail)
+        try AudioExporter.render(tracks: [wetTrack], duration: 1.0, to: wetCut)
+        try AudioExporter.render(tracks: [wetTrack], duration: 1.0, to: wetTail, tail: 2.0)
+        let wetLen = try lengthSeconds(wetTail)
+        let wetDecay = try rms(wetTail, 1.2, 2.2)
+        print(String(format: "   (reverb tail: %.3fs, decay rms %.4f)", wetLen, wetDecay))
+        check("reverb tail is kept past the arrangement", abs(wetLen - 3.0) < 0.05 && wetDecay > 0.001)
+
         // AB) Sidechain ducking: gain dips during a trigger hit, recovers after.
         let trigURL = tmp.appendingPathComponent("trigger.wav")
         try writePaddedTone(to: trigURL, silenceHead: 0.4, tone: 0.2, silenceTail: 0.8)
@@ -693,14 +746,15 @@ struct AudioChecks {
 
     // MARK: helpers
 
-    static func writeTone(to url: URL, freq: Double, seconds: Double, sampleRate: Double = 44_100) throws {
+    static func writeTone(to url: URL, freq: Double, seconds: Double, sampleRate: Double = 44_100,
+                          amplitude: Float = 0.5) throws {
         let format = AVAudioFormat(standardFormatWithSampleRate: sampleRate, channels: 1)!
         let file = try AVAudioFile(forWriting: url, settings: format.settings)
         let frames = AVAudioFrameCount(seconds * sampleRate)
         let buffer = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: frames)!
         buffer.frameLength = frames
         let ch = buffer.floatChannelData![0]
-        for i in 0..<Int(frames) { ch[i] = Float(sin(2 * .pi * freq * Double(i) / sampleRate)) * 0.5 }
+        for i in 0..<Int(frames) { ch[i] = Float(sin(2 * .pi * freq * Double(i) / sampleRate)) * amplitude }
         try file.write(from: buffer)
     }
 

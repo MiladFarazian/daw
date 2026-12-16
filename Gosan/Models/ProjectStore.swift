@@ -2545,6 +2545,26 @@ final class ProjectStore: ObservableObject {
 
     // MARK: - Export
 
+    private var masterEQGains: (low: Float, mid: Float, high: Float) {
+        (masterEqLow, masterEqMid, masterEqHigh)
+    }
+
+    /// Stereo bounce through the live master strip. A wet mix keeps 2.5 s of tail.
+    /// Track and stem bounces call `AudioExporter.render` directly so they stay pre-master.
+    private static func renderMix(tracks: [Track], duration: TimeInterval, to url: URL,
+                                  from: TimeInterval = 0, aac: Bool = false,
+                                  masterVolume: Float,
+                                  eq: (low: Float, mid: Float, high: Float)) throws {
+        let wet = tracks.contains {
+            $0.reverb > 0.001 || $0.delay > 0.001
+                || !$0.reverbAutomation.isEmpty || !$0.delayAutomation.isEmpty
+        }
+        try AudioExporter.render(tracks: tracks, duration: duration, to: url, from: from, aac: aac,
+                                 masterVolume: masterVolume,
+                                 masterEQLow: eq.low, masterEQMid: eq.mid, masterEQHigh: eq.high,
+                                 masterChain: true, tail: wet ? 2.5 : 0)
+    }
+
     func exportMixdown(aac: Bool = false, normalize: Bool = false) {
         exportRange(from: 0, duration: totalDuration, name: name, aac: aac, normalize: normalize)
     }
@@ -2555,6 +2575,7 @@ final class ProjectStore: ObservableObject {
         guard !tracks.isEmpty, !isExporting else { return }
         let snapshot = tracksWithLivePluginState()
         let duration = totalDuration, mv = masterVolume
+        let eq = masterEQGains
         let refName = url.deletingPathExtension().lastPathComponent
         let scoped = url.startAccessingSecurityScopedResource()
         isExporting = true
@@ -2562,7 +2583,7 @@ final class ProjectStore: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("refmix-\(UUID().uuidString).wav")
             do {
-                try AudioExporter.render(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv)
+                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq)
                 let yours = ReferenceMatch.metrics(url: tmp, duration: duration)
                 let refDur = (try? AVAudioFile(forReading: url))
                     .map { Double($0.length) / $0.processingFormat.sampleRate } ?? 60
@@ -2593,11 +2614,12 @@ final class ProjectStore: ObservableObject {
         guard !tracks.isEmpty, !isExporting else { return }
         let snapshot = tracksWithLivePluginState()
         let duration = totalDuration, mv = masterVolume
+        let eq = masterEQGains
         isExporting = true
         Task.detached(priority: .userInitiated) {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("loud-\(UUID().uuidString).wav")
             do {
-                try AudioExporter.render(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv)
+                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq)
                 let lufs = Loudness.integratedLUFS(url: tmp)
                 let peak = Loudness.peakDBFS(url: tmp)
                 try? FileManager.default.removeItem(at: tmp)
@@ -2635,11 +2657,12 @@ final class ProjectStore: ObservableObject {
 
         let snapshot = tracksWithLivePluginState()
         let masterVol = masterVolume
+        let eq = masterEQGains
         isExporting = true
         Task.detached(priority: .userInitiated) {
             do {
-                try AudioExporter.render(tracks: snapshot, duration: duration, to: url, from: from,
-                                         aac: aac, masterVolume: masterVol)
+                try Self.renderMix(tracks: snapshot, duration: duration, to: url, from: from,
+                                   aac: aac, masterVolume: masterVol, eq: eq)
                 if normalize && !aac { try AudioExporter.normalizeFile(at: url) }
                 await MainActor.run { self.isExporting = false }
             } catch {

@@ -292,7 +292,7 @@ final class AudioEngine {
             // Instrument track: schedule MIDI note on/off relative to the shared start.
             if let synth = node.synth {
                 if !track.isDrumKit { MIDISupport.program(synth.audioUnit, track.program) }
-                scheduleNotes(track.notes, on: synth, channel: track.midiChannel, from: position, lead: lead)
+                scheduleNotes(track.notes, on: synth, channel: track.midiChannel, from: position, startHost: startHost)
                 continue
             }
 
@@ -329,20 +329,60 @@ final class AudioEngine {
         }
     }
 
-    /// Schedule a track's notes as timer-fired MIDI events (live monitoring).
+    /// Fire note on/off from the same host clock the audio players were scheduled on.
+    /// One queue item per track walks the notes in order, so a long part does not
+    /// pin a thread per event.
     private func scheduleNotes(_ notes: [MIDINote], on synth: AVAudioUnit, channel: UInt8,
-                               from position: TimeInterval, lead: Double) {
-        let au = synth.audioUnit
+                               from position: TimeInterval, startHost: UInt64) {
+        struct Hit {
+            var host: UInt64
+            var on: Bool
+            var pitch: Int
+            var velocity: Int
+        }
+        var hits: [Hit] = []
         for note in notes {
-            let onDelay = note.start - position
             let offDelay = note.start + note.duration - position
             guard offDelay > 0 else { continue }
-            let onItem = DispatchWorkItem { MIDISupport.noteOn(au, pitch: note.pitch, velocity: note.velocity, channel: channel) }
-            let offItem = DispatchWorkItem { MIDISupport.noteOff(au, pitch: note.pitch, channel: channel) }
-            midiWorkItems.append(onItem); midiWorkItems.append(offItem)
-            DispatchQueue.main.asyncAfter(deadline: .now() + lead + max(0, onDelay), execute: onItem)
-            DispatchQueue.main.asyncAfter(deadline: .now() + lead + offDelay, execute: offItem)
+            hits.append(Hit(host: startHost + AVAudioTime.hostTime(forSeconds: max(0, note.start - position)),
+                            on: true, pitch: note.pitch, velocity: note.velocity))
+            hits.append(Hit(host: startHost + AVAudioTime.hostTime(forSeconds: offDelay),
+                            on: false, pitch: note.pitch, velocity: 0))
         }
+        guard !hits.isEmpty else { return }
+        hits.sort { $0.host < $1.host }
+
+        let au = synth.audioUnit
+        var item: DispatchWorkItem!
+        item = DispatchWorkItem {
+            for hit in hits {
+                if item.isCancelled { return }
+                var now = mach_absolute_time()
+                while now < hit.host {
+                    if item.isCancelled { return }
+                    let remain = AVAudioTime.seconds(forHostTime: hit.host - now)
+                    if remain > 0.02 {
+                        Thread.sleep(forTimeInterval: min(remain - 0.001, 0.02))
+                    } else if remain > 0.001 {
+                        Thread.sleep(forTimeInterval: remain - 0.0005)
+                    } else {
+                        while mach_absolute_time() < hit.host {
+                            if item.isCancelled { return }
+                        }
+                        break
+                    }
+                    now = mach_absolute_time()
+                }
+                if item.isCancelled { return }
+                if hit.on {
+                    MIDISupport.noteOn(au, pitch: hit.pitch, velocity: hit.velocity, channel: channel)
+                } else {
+                    MIDISupport.noteOff(au, pitch: hit.pitch, channel: channel)
+                }
+            }
+        }
+        midiWorkItems.append(item)
+        DispatchQueue.global(qos: .userInteractive).async(execute: item)
     }
 
     /// Play one bar of metronome clicks, then call `completion` (for a recording count-in).
