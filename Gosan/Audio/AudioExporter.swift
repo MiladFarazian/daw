@@ -46,20 +46,29 @@ enum AudioExporter {
         }
         var automated: [Automated] = []
 
-        let sharedReverb = AVAudioUnitReverb()
-        sharedReverb.loadFactoryPreset(.mediumHall)
-        sharedReverb.wetDryMix = 100
-        let sharedDelay = AVAudioUnitDelay()
-        sharedDelay.delayTime = 0.33
-        sharedDelay.feedback = 30
-        sharedDelay.wetDryMix = 100
+        let anyReverb = tracks.contains { $0.reverb > 0.001 || !$0.reverbAutomation.isEmpty }
+        let anyDelay = tracks.contains { $0.delay > 0.001 || !$0.delayAutomation.isEmpty }
         let reverbSum = AVAudioMixerNode()
         let delaySum = AVAudioMixerNode()
-        [sharedReverb, sharedDelay, reverbSum, delaySum].forEach { engine.attach($0) }
-        engine.connect(reverbSum, to: sharedReverb, format: renderFormat)
-        engine.connect(sharedReverb, to: mainMixer, format: renderFormat)
-        engine.connect(delaySum, to: sharedDelay, format: renderFormat)
-        engine.connect(sharedDelay, to: mainMixer, format: renderFormat)
+        if anyReverb {
+            let sharedReverb = AVAudioUnitReverb()
+            sharedReverb.loadFactoryPreset(.mediumHall)
+            sharedReverb.wetDryMix = 100
+            engine.attach(reverbSum)
+            engine.attach(sharedReverb)
+            engine.connect(reverbSum, to: sharedReverb, format: renderFormat)
+            engine.connect(sharedReverb, to: mainMixer, format: renderFormat)
+        }
+        if anyDelay {
+            let sharedDelay = AVAudioUnitDelay()
+            sharedDelay.delayTime = 0.33
+            sharedDelay.feedback = 30
+            sharedDelay.wetDryMix = 100
+            engine.attach(delaySum)
+            engine.attach(sharedDelay)
+            engine.connect(delaySum, to: sharedDelay, format: renderFormat)
+            engine.connect(sharedDelay, to: mainMixer, format: renderFormat)
+        }
 
         var groupMixers: [UUID: AVAudioMixerNode] = [:]
         func destination(for track: Track) -> AVAudioNode {
@@ -79,7 +88,17 @@ enum AudioExporter {
             var player: AVAudioPlayerNode?
             var latency: TimeInterval
         }
+        struct StaticMix {
+            var mixer: AVAudioMixerNode
+            var reverbSend: AVAudioMixerNode
+            var delaySend: AVAudioMixerNode
+            var volume: Float
+            var pan: Float
+            var reverb: Float
+            var delay: Float
+        }
         var built: [Built] = []
+        var staticMix: [StaticMix] = []
         var pendingMIDI: [(events: [MIDISupport.Event], index: Int)] = []
 
         for track in tracks {
@@ -95,9 +114,14 @@ enum AudioExporter {
                                           componentFlags: 0, componentFlagsMask: 0))
             let reverbSend = AVAudioMixerNode()
             let delaySend = AVAudioMixerNode()
+            let useReverb = track.reverb > 0.001 || !track.reverbAutomation.isEmpty
+            let useDelay = track.delay > 0.001 || !track.delayAutomation.isEmpty
             reverbSend.outputVolume = track.reverb
             delaySend.outputVolume = track.delay
-            [mixer, eq, comp, reverbSend, delaySend].forEach { engine.attach($0) }
+            var chain: [AVAudioNode] = [mixer, eq, comp]
+            if useReverb { chain.append(reverbSend) }
+            if useDelay { chain.append(delaySend) }
+            chain.forEach { engine.attach($0) }
             let threshold: Float = track.compress <= 0 ? 20 : 20 - track.compress * 50
             AudioUnitSetParameter(comp.audioUnit, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, threshold, 0)
             AudioUnitSetParameter(comp.audioUnit, kDynamicsProcessorParam_HeadRoom, kAudioUnitScope_Global, 0, 5, 0)
@@ -127,8 +151,8 @@ enum AudioExporter {
             // mixer → eq → comp → [plugins…] → group or master, plus post-fader sends.
             engine.connect(mixer, to: eq, format: renderFormat)
             engine.connect(eq, to: comp, format: renderFormat)
-            engine.connect(reverbSend, to: reverbSum, format: renderFormat)
-            engine.connect(delaySend, to: delaySum, format: renderFormat)
+            if useReverb { engine.connect(reverbSend, to: reverbSum, format: renderFormat) }
+            if useDelay { engine.connect(delaySend, to: delaySum, format: renderFormat) }
             var tail: AVAudioNode = comp
             var latency = sourceLatency
             for ref in track.plugins {
@@ -140,16 +164,22 @@ enum AudioExporter {
             }
             let dest = destination(for: track)
             let destBus = (dest as? AVAudioMixerNode)?.nextAvailableInputBus ?? 0
-            engine.connect(tail, to: [
-                AVAudioConnectionPoint(node: dest, bus: destBus),
-                AVAudioConnectionPoint(node: reverbSend, bus: 0),
-                AVAudioConnectionPoint(node: delaySend, bus: 0)
-            ], fromBus: 0, format: renderFormat)
+            var points = [AVAudioConnectionPoint(node: dest, bus: destBus)]
+            if useReverb { points.append(AVAudioConnectionPoint(node: reverbSend, bus: 0)) }
+            if useDelay { points.append(AVAudioConnectionPoint(node: delaySend, bus: 0)) }
+            if points.count == 1 {
+                engine.connect(tail, to: dest, fromBus: 0, toBus: destBus, format: renderFormat)
+            } else {
+                engine.connect(tail, to: points, fromBus: 0, format: renderFormat)
+            }
 
             let audible = soloing ? track.isSoloed : !track.isMuted
             let group = track.groupID.flatMap { gid in groups.first { $0.id == gid } }
-            mixer.outputVolume = audible && group?.muted != true ? track.volume : 0
+            let fader = audible && group?.muted != true ? track.volume : 0
+            mixer.outputVolume = fader
             mixer.pan = track.pan
+            staticMix.append(StaticMix(mixer: mixer, reverbSend: reverbSend, delaySend: delaySend,
+                                       volume: fader, pan: track.pan, reverb: track.reverb, delay: track.delay))
             if track.hasAutomation {
                 automated.append(Automated(track: track, mixer: mixer, eq: eq,
                                            reverbSend: reverbSend, delaySend: delaySend, audible: audible))
@@ -223,6 +253,18 @@ enum AudioExporter {
         try engine.enableManualRenderingMode(.offline, format: renderFormat,
                                              maximumFrameCount: 4096)
         try engine.start()
+        // Starting the engine can put mixer faders back to unity. Put the mix back
+        // before the first buffer, or a dry track picks up the shared hall and delay.
+        for mix in staticMix {
+            mix.mixer.outputVolume = mix.volume
+            mix.mixer.pan = mix.pan
+            mix.reverbSend.outputVolume = mix.reverb
+            mix.delaySend.outputVolume = mix.delay
+        }
+        for (id, bus) in groupMixers {
+            let group = groups.first { $0.id == id }
+            bus.outputVolume = (group?.muted == true) ? 0 : (group?.volume ?? 1)
+        }
         players.forEach { $0.play() }
         for synth in synths { MIDISupport.program(synth.au.audioUnit, synth.program) }
 

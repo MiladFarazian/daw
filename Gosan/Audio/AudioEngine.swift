@@ -228,8 +228,8 @@ final class AudioEngine {
                 self?.onTrackLevel?(id, min(1, peak))
             }
         }
-        applyMix(tracks: tracks)
         if !engine.isRunning { try? engine.start() }
+        applyMix(tracks: tracks)
     }
 
     /// Apply volume / pan / mute / solo to the per-track mixers.
