@@ -804,7 +804,6 @@ final class ProjectStore: ObservableObject {
                           let index = self.tracks.firstIndex(where: { $0.id == target }) {
                     self.recordUndo()
                     self.tracks[index].clips.append(Clip(asset: asset, startTime: position))
-                    self.totalDuration = max(self.totalDuration, position + asset.duration)
                     self.engine.prepare(tracks: self.effectiveTracks(), groups: self.groups)
                 } else {
                     self.addNamedTrack(name: "Recording", asset: asset, at: position)
@@ -837,7 +836,6 @@ final class ProjectStore: ObservableObject {
             track.clips = [clip]
             tracks.append(track)
         }
-        totalDuration = max(totalDuration, position + (takes.last.map { $0.offset + $0.duration } ?? asset.duration))
         engine.prepare(tracks: effectiveTracks(), groups: groups)
     }
 
