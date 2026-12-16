@@ -1409,16 +1409,17 @@ final class ProjectStore: ObservableObject {
         guard !tracks.isEmpty else { return }
         if currentTime >= totalDuration { currentTime = 0 }
         let base = currentTime
-        engine.play(tracks: effectiveTracks(), from: base, metronome: metronomeEnabled, tempo: tempo,
-                    tempoPoints: tempoPoints, beatsPerBar: beatsPerBar)
+        let startHost = engine.play(tracks: effectiveTracks(), from: base, metronome: metronomeEnabled, tempo: tempo,
+                                    tempoPoints: tempoPoints, beatsPerBar: beatsPerBar)
         isPlaying = true
 
-        let startedAt = Date()
         ticker?.invalidate()
         ticker = Timer.scheduledTimer(withTimeInterval: 1.0 / 60.0, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.isPlaying else { return }
-                self.currentTime = base + Date().timeIntervalSince(startedAt)
+                let now = mach_absolute_time()
+                let elapsed = now > startHost ? AVAudioTime.seconds(forHostTime: now - startHost) : 0
+                self.currentTime = base + elapsed
                 self.engine.applyAutomation(tracks: self.effectiveTracks(), at: self.currentTime)
                 if self.recorder.isRecording, let stopAt = self.punchStopAt, self.currentTime >= stopAt {
                     self.stopRecording()                       // punch-out

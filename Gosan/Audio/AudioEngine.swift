@@ -274,8 +274,10 @@ final class AudioEngine {
     }
 
     /// Start synchronized playback of all tracks from `position` seconds on the timeline.
+    /// Returns the host time at which `position` is actually heard (after the schedule lead).
+    @discardableResult
     func play(tracks: [Track], from position: TimeInterval, metronome: Bool = false,
-              tempo: Double = 120, tempoPoints: [TempoPoint] = [], beatsPerBar: Int = 4) {
+              tempo: Double = 120, tempoPoints: [TempoPoint] = [], beatsPerBar: Int = 4) -> UInt64 {
         prepare(tracks: tracks)
 
         let lead = 0.12 // schedule slightly in the future so every node starts together
@@ -327,6 +329,7 @@ final class AudioEngine {
             }
             player.play(at: t0)
         }
+        return startHost
     }
 
     /// Fire note on/off from the same host clock the audio players were scheduled on.
