@@ -56,6 +56,7 @@ struct Clip: Identifiable {
     // this clip's `offset`/`duration`, so playback and export read the active take for free.
     var takes: [Take] = []
     var activeTake: Int = 0
+    var comp: [CompSegment] = []
     var hasTakes: Bool { takes.count > 1 }
 
     var name: String { customName ?? asset.name }
@@ -98,13 +99,47 @@ struct Marker: Identifiable, Codable {
     var name: String
 }
 
-/// A MIDI note on an instrument track. Times are in seconds on the timeline.
+/// A MIDI note on an instrument track. `start`/`duration` are seconds on the timeline.
+/// `startBeat`/`durationBeats` are the musical source of truth once stamped (>= 0).
 struct MIDINote: Identifiable, Equatable {
     let id = UUID()
     var pitch: Int                  // 0...127 (60 = middle C)
     var start: TimeInterval
     var duration: TimeInterval
     var velocity: Int = 100         // 1...127
+    var startBeat: Double = -1
+    var durationBeats: Double = -1
+}
+
+/// A continuous controller event, stored in beats. `time` is the resolved second.
+struct MIDIControl: Identifiable, Equatable, Codable {
+    var id = UUID()
+    var controller: Int
+    var beat: Double
+    var value: Int
+    var time: TimeInterval = 0
+}
+
+/// One phrase of an instrument part. Notes inside use beats relative to the region start.
+struct MIDIRegion: Identifiable, Equatable {
+    var id = UUID()
+    var startBeat: Double
+    var lengthBeats: Double
+    var notes: [MIDINote] = []
+}
+
+/// A swipe-comp range inside a take folder. `start` is seconds from the clip's timeline start.
+struct CompSegment: Equatable, Codable {
+    var start: TimeInterval
+    var duration: TimeInterval
+    var take: Int
+}
+
+/// One slice of a clip to play: where it sits on the clip, and where it reads in the asset.
+struct CompSlice {
+    var timelineOffset: TimeInterval
+    var assetOffset: TimeInterval
+    var duration: TimeInterval
 }
 
 /// A breakpoint in an automation envelope (value is parameter-specific).
@@ -144,7 +179,7 @@ struct TrackGroup: Identifiable, Equatable {
     var name: String
     var colorIndex: Int
     var collapsed = false
-    var volume: Float = 1.0   // multiplies member volumes
+    var volume: Float = 1.0   // summing-bus fader
     var muted = false
     var soloed = false
 
@@ -179,6 +214,9 @@ struct Track: Identifiable {
     var program: Int = 0         // General-MIDI program (0 = grand piano)
     var instrumentPlugin: PluginRef?   // an AU instrument to use instead of the built-in GM synth
     var notes: [MIDINote] = []
+    var regions: [MIDIRegion] = []
+    var controls: [MIDIControl] = []
+    var sidechainID: UUID? = nil
 
     var midiChannel: UInt8 { isDrumKit ? 9 : 0 }
 
@@ -225,6 +263,33 @@ struct TempoPoint: Identifiable, Equatable, Codable {
     var id = UUID()
     var time: TimeInterval
     var bpm: Double
+    /// Musical position. Negative until stamped from `time`.
+    var beat: Double = -1
+
+    enum CodingKeys: String, CodingKey { case id, time, bpm, beat }
+
+    init(id: UUID = UUID(), time: TimeInterval, bpm: Double, beat: Double = -1) {
+        self.id = id
+        self.time = time
+        self.bpm = bpm
+        self.beat = beat
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        time = try c.decode(TimeInterval.self, forKey: .time)
+        bpm = try c.decode(Double.self, forKey: .bpm)
+        beat = try c.decodeIfPresent(Double.self, forKey: .beat) ?? -1
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(time, forKey: .time)
+        try c.encode(bpm, forKey: .bpm)
+        try c.encode(beat, forKey: .beat)
+    }
 }
 
 /// The BPM in effect at `time` given a base tempo + step tempo changes.
@@ -235,6 +300,98 @@ func tempoAt(_ time: TimeInterval, base: Double, points: [TempoPoint]) -> Double
 }
 
 /// Times (seconds) of each beat from 0…`until`, integrating step tempo changes. Pure.
+/// Beats elapsed from the start of the song to `time`, following the tempo map.
+func secondsToBeats(_ time: TimeInterval, base: Double, points: [TempoPoint]) -> Double {
+    guard time > 0 else { return 0 }
+    var t = 0.0
+    var beats = 0.0
+    var guardCount = 0
+    while t < time - 1e-9 && guardCount < 200_000 {
+        let beatLen = 60.0 / max(30, tempoAt(t, base: base, points: points))
+        let step = min(beatLen, time - t)
+        beats += step / beatLen
+        t += step
+        guardCount += 1
+    }
+    return beats
+}
+
+/// Seconds from the start of the song to `beat`, using tempo changes keyed by beat.
+func beatsToSeconds(_ beat: Double, base: Double, points: [TempoPoint]) -> TimeInterval {
+    guard beat > 0 else { return 0 }
+    let sorted = points.filter { $0.beat >= 0 }.sorted { $0.beat < $1.beat }
+    var b = 0.0
+    var t = 0.0
+    var bpm = max(30, base)
+    var index = 0
+    while b < beat - 1e-9 {
+        let nextBeat = index < sorted.count ? sorted[index].beat : beat
+        let seg = min(beat, max(b, nextBeat)) - b
+        if seg > 1e-9 {
+            t += seg * 60.0 / bpm
+            b += seg
+        }
+        if index < sorted.count && sorted[index].beat <= b + 1e-6 {
+            bpm = max(30, sorted[index].bpm)
+            index += 1
+        } else if seg <= 1e-9 {
+            break
+        }
+    }
+    return t
+}
+
+/// Per-track delay so every track's output lines up with the slowest plugin chain.
+func compensationDelays(_ latencies: [TimeInterval]) -> [TimeInterval] {
+    let slowest = latencies.max() ?? 0
+    return latencies.map { max(0, slowest - $0) }
+}
+
+/// How a clip plays. An empty comp is the active take. A comp is a set of take slices.
+func compSlices(comp: [CompSegment], takes: [Take], activeTake: Int,
+                clipOffset: TimeInterval, clipDuration: TimeInterval) -> [CompSlice] {
+    if comp.isEmpty || takes.isEmpty {
+        return [CompSlice(timelineOffset: 0, assetOffset: clipOffset, duration: clipDuration)]
+    }
+    var slices: [CompSlice] = []
+    var cursor = 0.0
+    func add(start: TimeInterval, duration: TimeInterval, take: Int) {
+        guard duration > 0.001, takes.indices.contains(take) else { return }
+        slices.append(CompSlice(timelineOffset: start,
+                                assetOffset: takes[take].offset + start,
+                                duration: duration))
+    }
+    for seg in comp.sorted(by: { $0.start < $1.start }) {
+        let start = min(max(0, seg.start), clipDuration)
+        if start > cursor + 0.001 { add(start: cursor, duration: start - cursor, take: activeTake) }
+        let duration = min(seg.duration, max(0, clipDuration - start))
+        add(start: start, duration: duration, take: seg.take)
+        cursor = max(cursor, start + max(0, duration))
+    }
+    if cursor < clipDuration - 0.001 { add(start: cursor, duration: clipDuration - cursor, take: activeTake) }
+    return slices.isEmpty
+        ? [CompSlice(timelineOffset: 0, assetOffset: clipOffset, duration: clipDuration)]
+        : slices
+}
+
+/// Phrases separated by a gap of at least `gap` seconds. Used as MIDI regions.
+func midiPhrases(_ notes: [MIDINote], gap: TimeInterval = 1.0) -> [(start: TimeInterval, end: TimeInterval)] {
+    let ordered = notes.sorted { $0.start < $1.start }
+    guard let first = ordered.first else { return [] }
+    var phrases: [(start: TimeInterval, end: TimeInterval)] = []
+    var start = first.start
+    var end = first.start + first.duration
+    for note in ordered.dropFirst() {
+        if note.start - end >= gap {
+            phrases.append((start, end))
+            start = note.start
+        }
+        end = max(end, note.start + note.duration)
+    }
+    phrases.append((start, end))
+    return phrases
+}
+
 func beatTimes(base: Double, points: [TempoPoint], until: TimeInterval) -> [TimeInterval] {
     guard until >= 0 else { return [] }
     var times: [TimeInterval] = []

@@ -35,11 +35,13 @@ struct TransportBar: View {
                     }
                     .help(project.isPlaying ? "Stop" : "Play")   // Space is bound in the Transport menu
                     Button { project.toggleRecord() } label: {
-                        let recording = recorder.isRecording || project.isRecordingMIDI
+                        let recording = recorder.isRecording || project.isRecordingMIDI || project.isCapturingAudio
                         Image(systemName: recording ? "stop.circle.fill" : "record.circle")
                             .foregroundStyle(recording ? .red : .primary)
                     }
-                    .help(project.armedTrackID != nil ? "Record MIDI on the armed track" : "Record a take")
+                    .help(project.armedTrackID == nil ? "Record a take"
+                          : (project.tracks.first { $0.id == project.armedTrackID }?.isInstrument == true
+                             ? "Record MIDI on the armed track" : "Record onto the armed track"))
                     iconButton("headphones", active: recorder.isMonitoring, help: "Monitor input") {
                         project.toggleMonitoring()
                     }
@@ -54,8 +56,9 @@ struct TransportBar: View {
                                help: "Musical Typing — play instruments from your keyboard (A=C, W=C#, S=D…; Z/X octave)") {
                         project.toggleMusicalTyping()
                     }
-                    if recorder.isRecording {
-                        InputLevelMeter(level: recorder.inputLevel).frame(width: 42, height: 6)
+                    if recorder.isRecording || project.isCapturingAudio {
+                        InputLevelMeter(level: project.isCapturingAudio ? project.inputLevel : recorder.inputLevel)
+                            .frame(width: 42, height: 6)
                     }
                 }
 
@@ -80,12 +83,12 @@ struct TransportBar: View {
                     }
                     TextField("", value: Binding(
                         get: { project.tempo },
-                        set: { project.tempo = min(300, max(30, $0.rounded())) }
+                        set: { project.setTempo($0.rounded()) }
                     ), format: .number)
                     .textFieldStyle(.plain).multilineTextAlignment(.trailing).frame(width: 30)
                     Stepper("", value: Binding(
                         get: { project.tempo },
-                        set: { project.tempo = min(300, max(30, $0)) }
+                        set: { project.setTempo($0) }
                     ), in: 30...300, step: 1).labelsHidden()
                     Button("Tap") { project.tapTempo() }.help("Tap tempo")
                     Menu("\(project.beatsPerBar)/4") {

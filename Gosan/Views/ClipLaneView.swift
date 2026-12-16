@@ -61,6 +61,13 @@ struct ClipLaneView: View {
                                 }
                                 Menu {
                                     ForEach(Array(clip.takes.enumerated()), id: \.element.id) { i, take in
+                                        Button("Use \(take.name) up to playhead") {
+                                            project.compUpToPlayhead(clip, on: track, take: i)
+                                        }
+                                    }
+                                } label: { Label("Comp up to Playhead", systemImage: "scissors") }
+                                Menu {
+                                    ForEach(Array(clip.takes.enumerated()), id: \.element.id) { i, take in
                                         Button(role: .destructive) {
                                             project.deleteTake(clip, on: track, index: i)
                                         } label: { Text("Delete \(take.name)") }
@@ -229,6 +236,12 @@ struct InstrumentLanePreview: View {
         GeometryReader { geo in
             let span = CGFloat(highPitch - lowPitch)
             ZStack(alignment: .topLeading) {
+                ForEach(Array(midiPhrases(track.notes).enumerated()), id: \.offset) { _, phrase in
+                    RoundedRectangle(cornerRadius: 3)
+                        .stroke(color.opacity(0.45), lineWidth: 1)
+                        .frame(width: max(4, CGFloat(phrase.end - phrase.start) * pps), height: geo.size.height - 2)
+                        .offset(x: CGFloat(phrase.start) * pps, y: 1)
+                }
                 ForEach(track.notes) { note in
                     let clamped = max(lowPitch, min(highPitch, note.pitch))
                     let y = (1 - CGFloat(clamped - lowPitch) / span) * (geo.size.height - 4)
