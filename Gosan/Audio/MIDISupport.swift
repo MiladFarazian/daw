@@ -38,6 +38,9 @@ enum MIDISupport {
     static func noteOff(_ au: AudioUnit, pitch: Int, channel: UInt8 = 0) {
         MusicDeviceMIDIEvent(au, UInt32(0x80 | channel), UInt32(pitch & 0x7F), 0, 0)
     }
+    static func control(_ au: AudioUnit, controller: Int, value: Int, channel: UInt8 = 0) {
+        MusicDeviceMIDIEvent(au, UInt32(0xB0 | channel), UInt32(controller & 0x7F), UInt32(value & 0x7F), 0)
+    }
     static func allNotesOff(_ au: AudioUnit, channel: UInt8 = 0) {
         MusicDeviceMIDIEvent(au, UInt32(0xB0 | channel), 123, 0, 0)
     }

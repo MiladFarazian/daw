@@ -81,7 +81,7 @@ final class ProjectStore: ObservableObject {
         var intervals: [TimeInterval] = []
         for i in 1..<tapTimes.count { intervals.append(tapTimes[i].timeIntervalSince(tapTimes[i - 1])) }
         let avg = intervals.reduce(0, +) / Double(intervals.count)
-        if avg > 0 { tempo = min(300, max(30, (60.0 / avg).rounded())) }
+        if avg > 0 { setTempo(min(300, max(30, (60.0 / avg).rounded()))) }
     }
     @Published var masterEqLow: Float = 0
     @Published var masterEqMid: Float = 0
@@ -92,12 +92,72 @@ final class ProjectStore: ObservableObject {
     // Tempo track: step tempo changes over the song (empty = constant `tempo`).
     @Published var tempoPoints: [TempoPoint] = []
 
+    func setTempo(_ bpm: Double) {
+        let clamped = min(300, max(30, bpm))
+        guard abs(clamped - tempo) > 0.01 else { return }
+        stampMusicalTimes()
+        tempo = clamped
+        applyMusicalTimes()
+    }
+
+    /// Remember each note's beat at the tempo that's playing now, when seconds are the edited value.
+    private func stampMusicalTimes() {
+        for ti in tracks.indices {
+            for ni in tracks[ti].notes.indices {
+                var note = tracks[ti].notes[ni]
+                let resolved = note.startBeat >= 0
+                    ? beatsToSeconds(note.startBeat, base: tempo, points: tempoPoints) : note.start
+                if note.startBeat < 0 || abs(resolved - note.start) > 0.001 {
+                    note.startBeat = secondsToBeats(note.start, base: tempo, points: tempoPoints)
+                    let endBeat = secondsToBeats(note.start + note.duration, base: tempo, points: tempoPoints)
+                    note.durationBeats = max(0, endBeat - note.startBeat)
+                    tracks[ti].notes[ni] = note
+                }
+            }
+            for ci in tracks[ti].controls.indices where tracks[ti].controls[ci].beat < 0 {
+                tracks[ti].controls[ci].beat = secondsToBeats(tracks[ti].controls[ci].time, base: tempo, points: tempoPoints)
+            }
+        }
+        for pi in tempoPoints.indices where tempoPoints[pi].beat < 0 {
+            tempoPoints[pi].beat = secondsToBeats(tempoPoints[pi].time, base: tempo, points: tempoPoints)
+        }
+    }
+
+    /// Rewrite cached seconds from beats after the tempo map changes.
+    private func applyMusicalTimes() {
+        for pi in tempoPoints.indices where tempoPoints[pi].beat >= 0 {
+            tempoPoints[pi].time = beatsToSeconds(tempoPoints[pi].beat, base: tempo, points: tempoPoints)
+        }
+        tempoPoints.sort { $0.time < $1.time }
+        for ti in tracks.indices {
+            for ni in tracks[ti].notes.indices where tracks[ti].notes[ni].startBeat >= 0 {
+                let note = tracks[ti].notes[ni]
+                tracks[ti].notes[ni].start = beatsToSeconds(note.startBeat, base: tempo, points: tempoPoints)
+                let end = beatsToSeconds(note.startBeat + max(0, note.durationBeats), base: tempo, points: tempoPoints)
+                tracks[ti].notes[ni].duration = max(0.01, end - tracks[ti].notes[ni].start)
+            }
+            for ci in tracks[ti].controls.indices where tracks[ti].controls[ci].beat >= 0 {
+                tracks[ti].controls[ci].time = beatsToSeconds(tracks[ti].controls[ci].beat, base: tempo, points: tempoPoints)
+            }
+        }
+    }
+
+    private func restamp(_ note: inout MIDINote) {
+        note.startBeat = secondsToBeats(note.start, base: tempo, points: tempoPoints)
+        let endBeat = secondsToBeats(note.start + note.duration, base: tempo, points: tempoPoints)
+        note.durationBeats = max(0, endBeat - note.startBeat)
+    }
+
     func addTempoChange(bpm: Double) {
         let clamped = min(300, max(30, bpm.rounded()))
         recordUndo()
+        stampMusicalTimes()
         tempoPoints.removeAll { abs($0.time - currentTime) < 0.01 }
-        tempoPoints.append(TempoPoint(time: currentTime, bpm: clamped))
+        var point = TempoPoint(time: currentTime, bpm: clamped)
+        point.beat = secondsToBeats(currentTime, base: tempo, points: tempoPoints)
+        tempoPoints.append(point)
         tempoPoints.sort { $0.time < $1.time }
+        applyMusicalTimes()
     }
     func removeTempoChange(_ point: TempoPoint) {
         recordUndo()
@@ -136,6 +196,9 @@ final class ProjectStore: ObservableObject {
     private let engine = AudioEngine()
     private var ticker: Timer?
     private var recordPosition: TimeInterval = 0
+    private var recordTargetID: UUID?
+    private var engineCapture = false
+    private var punchItem: DispatchWorkItem?
     // When cycle-recording (loop on, not punch), the loop region the passes get split into takes.
     private var cycleWindow: (start: TimeInterval, length: TimeInterval)?
 
@@ -149,6 +212,8 @@ final class ProjectStore: ObservableObject {
     @Published var musicalTypingOctave = 4
     @Published var armedTrackID: UUID?            // instrument track receiving live MIDI
     @Published private(set) var isRecordingMIDI = false
+    @Published private(set) var isCapturingAudio = false
+    @Published var inputLevel: Float = 0
     private var midiNoteStarts: [Int: TimeInterval] = [:]
 
     init(settings: AppSettings, taste: TasteEngine, recorder: Recorder, loops: LoopLibrary) {
@@ -159,6 +224,9 @@ final class ProjectStore: ObservableObject {
         recorder.onStarted = { [weak self] in self?.handleRecordingStarted() }
         recorder.onFinish = { [weak self] url in self?.placeRecording(url, at: self?.recordPosition ?? 0) }
         recorder.onError = { [weak self] message in self?.lastError = message }
+        engine.onInputLevel = { [weak self] level in
+            Task { @MainActor in self?.inputLevel = level }
+        }
         engine.onLevel = { [weak self] level in
             Task { @MainActor in self?.masterLevel = level }
         }
@@ -225,7 +293,9 @@ final class ProjectStore: ObservableObject {
     private func commitRecordedNote(pitch: Int, start: TimeInterval, end: TimeInterval, velocity: Int) {
         guard let id = armedTrackID, let ti = tracks.firstIndex(where: { $0.id == id }) else { return }
         let duration = max(0.05, end - start)
-        tracks[ti].notes.append(MIDINote(pitch: pitch, start: start, duration: duration, velocity: velocity))
+        var note = MIDINote(pitch: pitch, start: start, duration: duration, velocity: velocity)
+        restamp(&note)
+        tracks[ti].notes.append(note)
     }
 
     private func startMIDIRecording() {
@@ -373,7 +443,7 @@ final class ProjectStore: ObservableObject {
     func startSong(key: Int, vibe: SongVibe) {
         let scale: MusicScale = vibe.minor ? .minor : .major
         asOneUndoStep {
-            tempo = vibe.tempo
+            setTempo(vibe.tempo)
 
             // 1) Chords (the harmony everything else follows).
             var keys = Track(name: "Keys", colorIndex: tracks.count)
@@ -410,7 +480,7 @@ final class ProjectStore: ObservableObject {
       asOneUndoStep {
         let scale: MusicScale = vibe.minor ? .minor : .major
         let form = SongSection.defaultForm
-        tempo = vibe.tempo
+        setTempo(vibe.tempo)
         let secPerBar = Double(beatsPerBar) * 60.0 / max(1, tempo)
         let stepDur = secPerBar / 16
         func shift(_ notes: [MIDINote], by t: TimeInterval) -> [MIDINote] {
@@ -473,6 +543,7 @@ final class ProjectStore: ObservableObject {
         recordUndo()
         for i in tracks[ti].notes.indices {
             tracks[ti].notes[i].start = max(0, (tracks[ti].notes[i].start / grid).rounded() * grid)
+            restamp(&tracks[ti].notes[i])
         }
     }
 
@@ -617,12 +688,23 @@ final class ProjectStore: ObservableObject {
 
     func toggleRecord() {
         if isRecordingMIDI { stopMIDIRecording(); return }
-        if recorder.isRecording { stopRecording(); return }
+        if isCapturingAudio || recorder.isRecording { stopRecording(); return }
         // An armed instrument track records MIDI; otherwise capture mic audio.
-        if armedTrackID != nil { startMIDIRecording() } else { startRecording() }
+        if let id = armedTrackID, tracks.first(where: { $0.id == id })?.isInstrument == true {
+            startMIDIRecording()
+        } else {
+            startRecording()
+        }
     }
 
-    func toggleMonitoring() { recorder.toggleMonitoring() }
+    func toggleMonitoring() {
+        let on = !recorder.isMonitoring
+        recorder.setMonitoring(false)
+        recorder.isMonitoring = on
+        let target = armedTrackID ?? tracks.first { !$0.isInstrument }?.id
+        engine.prepare(tracks: effectiveTracks(), groups: groups)
+        engine.setInputMonitor(on, trackID: target)
+    }
 
     private func startRecording() {
         if isPlaying { stop() }
@@ -631,32 +713,76 @@ final class ProjectStore: ObservableObject {
             recordPosition = loopStart
             punchStopAt = loopEnd
             cycleWindow = nil
+        } else if loopActive && loopEnabled && loopEnd > loopStart {
+            // Capture starts at the loop-in so take windows line up with the region.
+            recordPosition = loopStart
+            punchStopAt = nil
+            cycleWindow = (start: loopStart, length: loopEnd - loopStart)
         } else {
             recordPosition = currentTime >= totalDuration ? 0 : currentTime
             punchStopAt = nil
-            // Loop (cycle) record: each pass over the region stacks as a take.
-            cycleWindow = (loopActive && loopEnabled && loopEnd > loopStart)
-                ? (start: loopStart, length: loopEnd - loopStart) : nil
+            cycleWindow = nil
         }
         currentTime = recordPosition
-        if countInEnabled {
-            engine.playCountIn(tempo: tempo, beatsPerBar: beatsPerBar) { [weak self] in
-                self?.recorder.startRecording()
+        recordTargetID = armedTrackID.flatMap { id in tracks.first { $0.id == id && !$0.isInstrument }?.id }
+        let begin = { [weak self] in
+            guard let self else { return }
+            self.engine.prepare(tracks: self.effectiveTracks(), groups: self.groups)
+            if self.recorder.isMonitoring, let target = self.recordTargetID {
+                self.engine.setInputMonitor(true, trackID: target)
             }
+            if self.engine.beginCapture() != nil {
+                self.engineCapture = true
+                self.isCapturingAudio = true
+                self.handleRecordingStarted()
+            } else {
+                self.recorder.startRecording()
+            }
+        }
+        if countInEnabled {
+            engine.playCountIn(tempo: tempo, beatsPerBar: beatsPerBar, completion: begin)
         } else {
-            recorder.startRecording() // calls back to handleRecordingStarted when capture begins
+            begin()
         }
     }
 
     private func stopRecording() {
+        punchItem?.cancel()
+        punchItem = nil
         punchStopAt = nil
-        recorder.stopRecording()  // fires onFinish → placeRecording
-        stop()
+        if engineCapture, let url = engine.endCapture() {
+            engineCapture = false
+            isCapturingAudio = false
+            inputLevel = 0
+            placeRecording(url, at: recordPosition)
+        } else {
+            recorder.stopRecording()
+        }
+        finishPlayback()
     }
 
     /// Once capture is live, roll the existing tracks so you can perform along.
     private func handleRecordingStarted() {
-        if !tracks.isEmpty { play() }
+        let cycle = cycleWindow
+        play()
+        if cycle != nil { currentTime = recordPosition }
+        guard let stopAt = punchStopAt else { return }
+        let wait = max(0, stopAt - recordPosition)
+        let origin = (isPlaying && engine.playbackOriginHost > 0) ? engine.playbackOriginHost : mach_absolute_time()
+        let host = origin &+ AVAudioTime.hostTime(forSeconds: wait)
+        let item = DispatchWorkItem { [weak self] in self?.stopRecording() }
+        punchItem = item
+        DispatchQueue.global(qos: .userInteractive).async {
+            while !item.isCancelled && mach_absolute_time() &+ 2_000_000 < host {
+                let left = AVAudioTime.seconds(forHostTime: host &- mach_absolute_time())
+                if left > 0.002 { Thread.sleep(forTimeInterval: min(left * 0.5, 0.02)) }
+            }
+            while !item.isCancelled && mach_absolute_time() < host { Thread.sleep(forTimeInterval: 0.0002) }
+            DispatchQueue.main.async {
+                guard !item.isCancelled else { return }
+                item.perform()
+            }
+        }
     }
 
     /// Drop the finished take on a new track at the position recording started.
@@ -673,7 +799,13 @@ final class ProjectStore: ObservableObject {
             let takes = cycle.map { cycleTakeWindows(recorded: asset.duration, loopLength: $0.length) } ?? []
             await MainActor.run {
                 if takes.count > 1, let cw = cycle {
-                    self.addTakeFolderTrack(asset: asset, takes: takes, at: cw.start)
+                    self.addTakeFolder(asset: asset, takes: takes, at: cw.start)
+                } else if let target = self.recordTargetID,
+                          let index = self.tracks.firstIndex(where: { $0.id == target }) {
+                    self.recordUndo()
+                    self.tracks[index].clips.append(Clip(asset: asset, startTime: position))
+                    self.totalDuration = max(self.totalDuration, position + asset.duration)
+                    self.engine.prepare(tracks: self.effectiveTracks(), groups: self.groups)
                 } else {
                     self.addNamedTrack(name: "Recording", asset: asset, at: position)
                 }
@@ -689,19 +821,24 @@ final class ProjectStore: ObservableObject {
         engine.prepare(tracks: effectiveTracks())
     }
 
-    /// A new track whose single clip is a take folder (the most recent pass is active).
-    private func addTakeFolderTrack(asset: AudioAsset, takes: [Take], at position: TimeInterval) {
+    /// A take folder on the armed audio track, or a new track when nothing is armed.
+    private func addTakeFolder(asset: AudioAsset, takes: [Take], at position: TimeInterval) {
         recordUndo()
-        var track = Track(name: "Recording", colorIndex: tracks.count)
         var clip = Clip(asset: asset, startTime: position)
         clip.takes = takes
-        let active = takes.count - 1        // default to the last (most recent) take, like Logic
+        let active = takes.count - 1
         clip.activeTake = active
         clip.offset = takes[active].offset
         clip.duration = takes[active].duration
-        track.clips = [clip]
-        tracks.append(track)
-        engine.prepare(tracks: effectiveTracks())
+        if let target = recordTargetID, let index = tracks.firstIndex(where: { $0.id == target }) {
+            tracks[index].clips.append(clip)
+        } else {
+            var track = Track(name: "Recording", colorIndex: tracks.count)
+            track.clips = [clip]
+            tracks.append(track)
+        }
+        totalDuration = max(totalDuration, position + (takes.last.map { $0.offset + $0.duration } ?? asset.duration))
+        engine.prepare(tracks: effectiveTracks(), groups: groups)
     }
 
     // MARK: - AI (Music.ai)
@@ -1409,8 +1546,11 @@ final class ProjectStore: ObservableObject {
         guard !tracks.isEmpty else { return }
         if currentTime >= totalDuration { currentTime = 0 }
         let base = currentTime
+        let looping = loopActive && !recorder.isRecording && !engineCapture
         let startHost = engine.play(tracks: effectiveTracks(), from: base, metronome: metronomeEnabled, tempo: tempo,
-                                    tempoPoints: tempoPoints, beatsPerBar: beatsPerBar)
+                                    tempoPoints: tempoPoints, beatsPerBar: beatsPerBar,
+                                    loopStart: looping ? loopStart : nil, loopEnd: looping ? loopEnd : nil,
+                                    groups: groups)
         isPlaying = true
 
         ticker?.invalidate()
@@ -1419,13 +1559,18 @@ final class ProjectStore: ObservableObject {
                 guard let self, self.isPlaying else { return }
                 let now = mach_absolute_time()
                 let elapsed = now > startHost ? AVAudioTime.seconds(forHostTime: now - startHost) : 0
-                self.currentTime = base + elapsed
-                self.engine.applyAutomation(tracks: self.effectiveTracks(), at: self.currentTime)
-                if self.recorder.isRecording, let stopAt = self.punchStopAt, self.currentTime >= stopAt {
-                    self.stopRecording()                       // punch-out
-                } else if self.loopActive && self.currentTime >= self.loopEnd && !self.recorder.isRecording {
-                    self.seek(to: self.loopStart)              // loop restart (not while recording)
-                } else if self.currentTime >= self.totalDuration {
+                var raw = base + elapsed
+                let capturing = self.recorder.isRecording || self.engineCapture
+                if self.loopActive && !capturing && raw >= self.loopEnd {
+                    let span = self.loopEnd - self.loopStart
+                    let into = span > 0 ? (raw - self.loopStart).truncatingRemainder(dividingBy: span) : 0
+                    raw = self.loopStart + into
+                }
+                self.currentTime = raw
+                self.engine.applyAutomation(tracks: self.effectiveTracks(), at: raw)
+                if capturing, let stopAt = self.punchStopAt, raw >= stopAt {
+                    self.stopRecording()
+                } else if !capturing && !self.loopActive && raw >= self.totalDuration + self.engine.maxLatency {
                     self.stop()
                 }
             }
@@ -1433,6 +1578,14 @@ final class ProjectStore: ObservableObject {
     }
 
     func stop() {
+        if isCapturingAudio || recorder.isRecording {
+            stopRecording()
+            return
+        }
+        finishPlayback()
+    }
+
+    private func finishPlayback() {
         engine.stop()
         isPlaying = false
         masterLevel = 0
@@ -1547,7 +1700,6 @@ final class ProjectStore: ObservableObject {
         return tracks.map { track in
             guard let gid = track.groupID, let g = groups.first(where: { $0.id == gid }) else { return track }
             var t = track
-            t.volume = track.volume * g.volume
             t.isMuted = track.isMuted || g.muted
             t.isSoloed = track.isSoloed || g.soloed
             return t
@@ -1562,28 +1714,33 @@ final class ProjectStore: ObservableObject {
         let group = TrackGroup(name: name ?? "Group \(groups.count + 1)", colorIndex: groups.count)
         groups.append(group)
         for i in tracks.indices where trackIDs.contains(tracks[i].id) { tracks[i].groupID = group.id }
-        refreshMix()
+        rebuildGraph()
     }
 
     func ungroup(_ group: TrackGroup) {
         recordUndo()
         for i in tracks.indices where tracks[i].groupID == group.id { tracks[i].groupID = nil }
         groups.removeAll { $0.id == group.id }
-        refreshMix()
+        rebuildGraph()
     }
 
     func addToGroup(_ track: Track, group: TrackGroup) {
         guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
         recordUndo()
         tracks[i].groupID = group.id
-        refreshMix()
+        rebuildGraph()
     }
 
     func removeFromGroup(_ track: Track) {
         guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
         recordUndo()
         tracks[i].groupID = nil
-        refreshMix()
+        rebuildGraph()
+    }
+
+    /// Membership changes rewire the summing buses. Volume and mute stay on the live mixers.
+    private func rebuildGraph() {
+        engine.reload(tracks: effectiveTracks(), groups: groups)
     }
 
     private func mutateGroup(_ group: TrackGroup, _ change: (inout TrackGroup) -> Void) {
@@ -1627,17 +1784,38 @@ final class ProjectStore: ObservableObject {
     func importMIDIFile(_ url: URL) {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-        guard let data = try? Data(contentsOf: url), let parsed = MIDIFile.read(data), !parsed.notes.isEmpty else {
+        guard let data = try? Data(contentsOf: url), let song = MIDIFile.readSong(data),
+              song.parts.contains(where: { !$0.notes.isEmpty || !$0.controls.isEmpty }) else {
             lastError = "Couldn't read that MIDI file."
             return
         }
         recordUndo()
-        if tracks.isEmpty { tempo = min(300, max(30, parsed.tempo)) }
-        var track = Track(name: url.deletingPathExtension().lastPathComponent, colorIndex: tracks.count)
-        track.isInstrument = true
-        track.notes = parsed.notes
-        tracks.append(track)
-        engine.prepare(tracks: effectiveTracks())
+        if tracks.isEmpty {
+            tempo = min(300, max(30, song.tempo))
+            tempoPoints = song.changes.map { TempoPoint(time: 0, bpm: min(300, max(30, $0.bpm)), beat: $0.beat) }
+            applyMusicalTimes()
+        }
+        let baseName = url.deletingPathExtension().lastPathComponent
+        for (index, part) in song.parts.enumerated() where !part.notes.isEmpty || !part.controls.isEmpty {
+            var track = Track(name: song.parts.count == 1 ? baseName : "\(baseName) \(index + 1)",
+                              colorIndex: tracks.count)
+            track.isInstrument = true
+            track.notes = part.notes.map { note in
+                var copy = note
+                guard copy.startBeat >= 0 else { return copy }
+                copy.start = beatsToSeconds(copy.startBeat, base: tempo, points: tempoPoints)
+                let end = beatsToSeconds(copy.startBeat + max(0, copy.durationBeats), base: tempo, points: tempoPoints)
+                copy.duration = max(0.01, end - copy.start)
+                return copy
+            }
+            track.controls = part.controls.map { cc in
+                var copy = cc
+                copy.time = beatsToSeconds(copy.beat, base: tempo, points: tempoPoints)
+                return copy
+            }
+            tracks.append(track)
+        }
+        engine.prepare(tracks: effectiveTracks(), groups: groups)
     }
 
     @discardableResult
@@ -1669,7 +1847,9 @@ final class ProjectStore: ObservableObject {
     func addNote(_ note: MIDINote, to track: Track) {
         guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
         recordUndo()
-        tracks[i].notes.append(note)
+        var stamped = note
+        restamp(&stamped)
+        tracks[i].notes.append(stamped)
     }
 
     /// Duplicate a clip back-to-back `times` more times (loop/repeat to fill).
@@ -1786,6 +1966,7 @@ final class ProjectStore: ObservableObject {
               let ni = tracks[ti].notes.firstIndex(where: { $0.id == note.id }) else { return }
         recordUndo()
         change(&tracks[ti].notes[ni])
+        restamp(&tracks[ti].notes[ni])
     }
 
     func setProgram(_ track: Track, _ program: Int) {
@@ -1857,7 +2038,7 @@ final class ProjectStore: ObservableObject {
                 let points = Sidechain.duckingPoints(triggerURL: tmp, depth: depth, release: release)
                 try? FileManager.default.removeItem(at: tmp)
                 await MainActor.run {
-                    self.applySidechain(targetID: targetID, points: points, trigger: trigger.name)
+                    self.applySidechain(targetID: targetID, triggerID: triggerID, points: points, trigger: trigger.name)
                     self.isExporting = false
                 }
             } catch {
@@ -1869,11 +2050,12 @@ final class ProjectStore: ObservableObject {
         }
     }
 
-    private func applySidechain(targetID: UUID, points: [(time: TimeInterval, value: Float)], trigger: String) {
+    private func applySidechain(targetID: UUID, triggerID: UUID, points: [(time: TimeInterval, value: Float)], trigger: String) {
         guard let ti = tracks.firstIndex(where: { $0.id == targetID }), !points.isEmpty else { return }
         recordUndo()
+        tracks[ti].sidechainID = triggerID
         tracks[ti].volumeAutomation = points.map { AutomationPoint(time: $0.time, value: $0.value) }
-        infoMessage = "Ducked “\(tracks[ti].name)” by “\(trigger)” — tweak it in the Automation editor (Volume lane)."
+        infoMessage = "Ducked “\(tracks[ti].name)” by “\(trigger)”. Live playback follows the trigger; the bounce uses the volume lane."
     }
 
     func clearAutomation(_ track: Track, _ lane: WritableKeyPath<Track, [AutomationPoint]>) {
@@ -2143,10 +2325,24 @@ final class ProjectStore: ObservableObject {
         engine.applyMix(tracks: effectiveTracks())
     }
 
+    /// Paint the chosen take from the last comp point up to the playhead.
+    func compUpToPlayhead(_ clip: Clip, on track: Track, take: Int) {
+        guard clip.hasTakes, clip.takes.indices.contains(take) else { return }
+        let local = currentTime - clip.startTime
+        guard local > 0.02 else { return }
+        recordUndo()
+        updateClip(clip, on: track) { c in
+            let start = c.comp.last.map { $0.start + $0.duration } ?? 0
+            let end = min(local, c.duration)
+            guard end > start + 0.01 else { return }
+            c.comp.append(CompSegment(start: start, duration: end - start, take: take))
+        }
+    }
+
     /// Collapse the take folder to just the active take (commit the comp).
     func flattenTakes(_ clip: Clip, on track: Track) {
         recordUndo()
-        updateClip(clip, on: track) { $0.takes = []; $0.activeTake = 0 }
+        updateClip(clip, on: track) { $0.takes = []; $0.activeTake = 0; $0.comp = [] }
     }
 
     /// Remove one take from the folder, keeping a sensible active take.
@@ -2556,7 +2752,8 @@ final class ProjectStore: ObservableObject {
     private nonisolated static func renderMix(tracks: [Track], duration: TimeInterval, to url: URL,
                                   from: TimeInterval = 0, aac: Bool = false,
                                   masterVolume: Float,
-                                  eq: (low: Float, mid: Float, high: Float)) throws {
+                                  eq: (low: Float, mid: Float, high: Float),
+                                  groups: [TrackGroup] = []) throws {
         let wet = tracks.contains {
             $0.reverb > 0.001 || $0.delay > 0.001
                 || !$0.reverbAutomation.isEmpty || !$0.delayAutomation.isEmpty
@@ -2564,7 +2761,7 @@ final class ProjectStore: ObservableObject {
         try AudioExporter.render(tracks: tracks, duration: duration, to: url, from: from, aac: aac,
                                  masterVolume: masterVolume,
                                  masterEQLow: eq.low, masterEQMid: eq.mid, masterEQHigh: eq.high,
-                                 masterChain: true, tail: wet ? 2.5 : 0)
+                                 masterChain: true, tail: wet ? 2.5 : 0, groups: groups)
     }
 
     func exportMixdown(aac: Bool = false, normalize: Bool = false) {
@@ -2578,6 +2775,7 @@ final class ProjectStore: ObservableObject {
         let snapshot = tracksWithLivePluginState()
         let duration = totalDuration, mv = masterVolume
         let eq = masterEQGains
+        let mixGroups = groups
         let refName = url.deletingPathExtension().lastPathComponent
         let scoped = url.startAccessingSecurityScopedResource()
         isExporting = true
@@ -2585,7 +2783,7 @@ final class ProjectStore: ObservableObject {
             defer { if scoped { url.stopAccessingSecurityScopedResource() } }
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("refmix-\(UUID().uuidString).wav")
             do {
-                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq)
+                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq, groups: mixGroups)
                 let yours = ReferenceMatch.metrics(url: tmp, duration: duration)
                 let refDur = (try? AVAudioFile(forReading: url))
                     .map { Double($0.length) / $0.processingFormat.sampleRate } ?? 60
@@ -2617,11 +2815,12 @@ final class ProjectStore: ObservableObject {
         let snapshot = tracksWithLivePluginState()
         let duration = totalDuration, mv = masterVolume
         let eq = masterEQGains
+        let mixGroups = groups
         isExporting = true
         Task.detached(priority: .userInitiated) {
             let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("loud-\(UUID().uuidString).wav")
             do {
-                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq)
+                try Self.renderMix(tracks: snapshot, duration: duration, to: tmp, masterVolume: mv, eq: eq, groups: mixGroups)
                 let lufs = Loudness.integratedLUFS(url: tmp)
                 let peak = Loudness.peakDBFS(url: tmp)
                 try? FileManager.default.removeItem(at: tmp)
@@ -2660,11 +2859,12 @@ final class ProjectStore: ObservableObject {
         let snapshot = tracksWithLivePluginState()
         let masterVol = masterVolume
         let eq = masterEQGains
+        let mixGroups = groups
         isExporting = true
         Task.detached(priority: .userInitiated) {
             do {
                 try Self.renderMix(tracks: snapshot, duration: duration, to: url, from: from,
-                                   aac: aac, masterVolume: masterVol, eq: eq)
+                                   aac: aac, masterVolume: masterVol, eq: eq, groups: mixGroups)
                 if normalize && !aac { try AudioExporter.normalizeFile(at: url) }
                 await MainActor.run { self.isExporting = false }
             } catch {
@@ -3115,13 +3315,16 @@ final class ProjectStore: ObservableObject {
                             },
                             activeTake: clip.activeTake,
                             sunoClipID: clip.asset.sunoClipID,
-                            sunoStyleTags: clip.asset.sunoStyleTags)
+                            sunoStyleTags: clip.asset.sunoStyleTags,
+                            comp: clip.comp.isEmpty ? nil : clip.comp)
                     },
                     isInstrument: track.isInstrument, isDrumKit: track.isDrumKit, program: track.program,
                     instrumentPlugin: track.instrumentPlugin,
                     notes: track.notes.map {
                         ProjectDocument.NoteData(pitch: $0.pitch, start: $0.start,
-                                                 duration: $0.duration, velocity: $0.velocity)
+                                                 duration: $0.duration, velocity: $0.velocity,
+                                                 startBeat: $0.startBeat >= 0 ? $0.startBeat : nil,
+                                                 durationBeats: $0.durationBeats >= 0 ? $0.durationBeats : nil)
                     },
                     volumeAutomation: track.volumeAutomation.map { ProjectDocument.PointData(time: $0.time, value: $0.value) },
                     panAutomation: track.panAutomation.map { ProjectDocument.PointData(time: $0.time, value: $0.value) },
@@ -3134,7 +3337,12 @@ final class ProjectStore: ObservableObject {
                         var r = ref
                         if let data = engine.pluginState(trackID: track.id, index: idx) { r.stateData = data }
                         return r
-                    })
+                    },
+                    controls: track.controls.isEmpty ? nil : track.controls.map {
+                        ProjectDocument.ControlData(controller: $0.controller, beat: $0.beat,
+                                                    value: $0.value, time: $0.time)
+                    },
+                    sidechainID: track.sidechainID)
             },
             markers: markers,
             masterEqLow: masterEqLow, masterEqMid: masterEqMid, masterEqHigh: masterEqHigh,
@@ -3174,8 +3382,15 @@ final class ProjectStore: ObservableObject {
             track.program = trackData.program
             track.instrumentPlugin = trackData.instrumentPlugin
             track.notes = trackData.notes.map {
-                MIDINote(pitch: $0.pitch, start: $0.start, duration: $0.duration, velocity: $0.velocity)
+                var note = MIDINote(pitch: $0.pitch, start: $0.start, duration: $0.duration, velocity: $0.velocity)
+                note.startBeat = $0.startBeat ?? -1
+                note.durationBeats = $0.durationBeats ?? -1
+                return note
             }
+            track.controls = (trackData.controls ?? []).map {
+                MIDIControl(controller: $0.controller, beat: $0.beat, value: $0.value, time: $0.time)
+            }
+            track.sidechainID = trackData.sidechainID
             track.volumeAutomation = trackData.volumeAutomation.map { AutomationPoint(time: $0.time, value: $0.value) }
             track.panAutomation = trackData.panAutomation.map { AutomationPoint(time: $0.time, value: $0.value) }
             track.reverbAutomation = trackData.reverbAutomation.map { AutomationPoint(time: $0.time, value: $0.value) }
@@ -3220,6 +3435,7 @@ final class ProjectStore: ObservableObject {
                 clip.customName = clipData.customName
                 clip.takes = clipData.takes.map { Take(offset: $0.offset, duration: $0.duration, name: $0.name) }
                 clip.activeTake = clipData.activeTake
+                clip.comp = clipData.comp ?? []
                 clips.append(clip)
             }
             track.clips = clips

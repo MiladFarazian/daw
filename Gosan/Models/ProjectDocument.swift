@@ -58,6 +58,15 @@ struct ProjectDocument: Codable {
         var eqMidAutomation: [PointData] = []
         var eqHighAutomation: [PointData] = []
         var plugins: [PluginRef] = []
+        var controls: [ControlData]? = nil
+        var sidechainID: UUID? = nil
+    }
+
+    struct ControlData: Codable {
+        var controller: Int
+        var beat: Double
+        var value: Int
+        var time: TimeInterval = 0
     }
 
     struct NoteData: Codable {
@@ -65,6 +74,8 @@ struct ProjectDocument: Codable {
         var start: TimeInterval
         var duration: TimeInterval
         var velocity: Int = 100
+        var startBeat: Double? = nil
+        var durationBeats: Double? = nil
     }
 
     struct PointData: Codable {
@@ -94,6 +105,7 @@ struct ProjectDocument: Codable {
         /// Suno style tags; nil for non-Suno clips or clips generated before Wave 2.
         /// Decoded with decodeIfPresent so old saved projects (missing key) still load.
         var sunoStyleTags: String? = nil
+        var comp: [CompSegment]? = nil
     }
 
     struct TakeData: Codable {

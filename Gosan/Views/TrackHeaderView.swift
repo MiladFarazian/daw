@@ -48,14 +48,14 @@ struct TrackHeaderView: View {
                 }
 
                 HStack(spacing: 6) {
-                    if track.isInstrument {
-                        Button { project.armTrack(track) } label: {
-                            Image(systemName: project.armedTrackID == track.id ? "record.circle.fill" : "record.circle")
-                                .foregroundStyle(project.armedTrackID == track.id ? .red : .secondary)
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Arm for MIDI recording (play your controller, then press Record)")
+                    Button { project.armTrack(track) } label: {
+                        Image(systemName: project.armedTrackID == track.id ? "record.circle.fill" : "record.circle")
+                            .foregroundStyle(project.armedTrackID == track.id ? .red : .secondary)
                     }
+                    .buttonStyle(.borderless)
+                    .help(track.isInstrument
+                          ? "Arm for MIDI recording (play your controller, then press Record)"
+                          : "Arm so Record lands on this track")
 
                     Toggle("M", isOn: Binding(
                         get: { track.isMuted },

@@ -104,4 +104,94 @@ enum MIDIFile {
         }
         return (notes.sorted { $0.start < $1.start }, tempo)
     }
+
+    struct Part {
+        var notes: [MIDINote]
+        var controls: [MIDIControl]
+    }
+
+    /// One part per SMF track, with the tempo map in beats (quarter notes).
+    struct Song {
+        var tempo: Double
+        var changes: [(beat: Double, bpm: Double)]
+        var parts: [Part]
+    }
+
+    static func readSong(_ data: Data) -> Song? {
+        let bytes = [UInt8](data)
+        guard bytes.count > 14, String(bytes: bytes[0..<4], encoding: .ascii) == "MThd" else { return nil }
+        var i = 8
+        func u16() -> Int { let v = (Int(bytes[i]) << 8) | Int(bytes[i + 1]); i += 2; return v }
+        func u32() -> Int { let v = (Int(bytes[i]) << 24) | (Int(bytes[i+1]) << 16) | (Int(bytes[i+2]) << 8) | Int(bytes[i+3]); i += 4; return v }
+        _ = u16()
+        let ntracks = max(1, u16())
+        let division = max(1, u16())
+
+        var tempo = 120.0
+        var sawTempo = false
+        var changes: [(beat: Double, bpm: Double)] = []
+        var parts: [Part] = []
+
+        for _ in 0..<ntracks {
+            guard i + 8 <= bytes.count, String(bytes: bytes[i..<i+4], encoding: .ascii) == "MTrk" else { break }
+            i += 4
+            let trackLen = u32()
+            let end = min(bytes.count, i + trackLen)
+            var tick = 0
+            var status: UInt8 = 0
+            var active: [Int: (tick: Int, vel: Int)] = [:]
+            var notes: [MIDINote] = []
+            var controls: [MIDIControl] = []
+            func vlqRead() -> Int { var v = 0; while i < end { let b = bytes[i]; i += 1; v = (v << 7) | Int(b & 0x7F); if b & 0x80 == 0 { break } }; return v }
+            func beats(_ t: Int) -> Double { Double(t) / Double(division) }
+
+            while i < end {
+                tick += vlqRead()
+                guard i < end else { break }
+                if bytes[i] & 0x80 != 0 { status = bytes[i]; i += 1 }
+                let cmd = status & 0xF0
+                if status == 0xFF {
+                    let type = bytes[i]; i += 1
+                    let mlen = vlqRead()
+                    if type == 0x51, mlen == 3, i + 2 < end {
+                        let mpq = (Int(bytes[i]) << 16) | (Int(bytes[i+1]) << 8) | Int(bytes[i+2])
+                        if mpq > 0 {
+                            let bpm = 60_000_000.0 / Double(mpq)
+                            if !sawTempo { tempo = bpm; sawTempo = true }
+                            else { changes.append((beats(tick), bpm)) }
+                        }
+                    }
+                    i += mlen
+                } else if status == 0xF0 || status == 0xF7 {
+                    i += vlqRead()
+                } else if cmd == 0x90 || cmd == 0x80 {
+                    guard i + 1 < end else { break }
+                    let pitch = Int(bytes[i]); let vel = Int(bytes[i + 1]); i += 2
+                    if cmd == 0x90 && vel > 0 {
+                        active[pitch] = (tick, vel)
+                    } else if let onset = active.removeValue(forKey: pitch) {
+                        let startBeat = beats(onset.tick)
+                        var note = MIDINote(pitch: pitch, start: 0,
+                                            duration: 0.25, velocity: onset.vel)
+                        note.startBeat = startBeat
+                        note.durationBeats = max(1.0 / Double(division), beats(tick) - startBeat)
+                        notes.append(note)
+                    }
+                } else if cmd == 0xB0 {
+                    guard i + 1 < end else { break }
+                    let cc = Int(bytes[i]); let value = Int(bytes[i + 1]); i += 2
+                    controls.append(MIDIControl(controller: cc, beat: beats(tick), value: value))
+                } else if cmd == 0xC0 || cmd == 0xD0 {
+                    i += 1
+                } else {
+                    i += 2
+                }
+            }
+            i = end
+            if !notes.isEmpty || !controls.isEmpty {
+                parts.append(Part(notes: notes.sorted { $0.startBeat < $1.startBeat }, controls: controls))
+            }
+        }
+        return Song(tempo: tempo, changes: changes, parts: parts)
+    }
 }

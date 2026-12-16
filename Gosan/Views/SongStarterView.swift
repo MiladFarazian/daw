@@ -382,7 +382,7 @@ struct SongStarterView: View {
 
             Button("Start song") {
                 // Set project musical context to match choices
-                project.tempo = bpm
+                project.setTempo(bpm)
                 project.scaleLockEnabled = true
                 project.scaleLockRoot = key
                 project.scaleLockScale = isMinor ? .minor : .major

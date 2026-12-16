@@ -21,6 +21,7 @@ enum AudioExporter {
                        from: TimeInterval = 0, aac: Bool = false, masterVolume: Float = 1.0,
                        masterEQLow: Float = 0, masterEQMid: Float = 0, masterEQHigh: Float = 0,
                        masterChain: Bool = false, tail: TimeInterval = 0,
+                       groups: [TrackGroup] = [],
                        sampleRate: Double = 44_100) throws {
         let renderDuration = duration + max(0, tail)
         let totalFrames = AVAudioFramePosition((renderDuration * sampleRate).rounded(.up))
@@ -40,10 +41,46 @@ enum AudioExporter {
         struct Automated {
             let track: Track
             let mixer: AVAudioMixerNode; let eq: AVAudioUnitEQ
-            let reverb: AVAudioUnitReverb; let delay: AVAudioUnitDelay
+            let reverbSend: AVAudioMixerNode; let delaySend: AVAudioMixerNode
             let audible: Bool
         }
         var automated: [Automated] = []
+
+        let sharedReverb = AVAudioUnitReverb()
+        sharedReverb.loadFactoryPreset(.mediumHall)
+        sharedReverb.wetDryMix = 100
+        let sharedDelay = AVAudioUnitDelay()
+        sharedDelay.delayTime = 0.33
+        sharedDelay.feedback = 30
+        sharedDelay.wetDryMix = 100
+        let reverbSum = AVAudioMixerNode()
+        let delaySum = AVAudioMixerNode()
+        [sharedReverb, sharedDelay, reverbSum, delaySum].forEach { engine.attach($0) }
+        engine.connect(reverbSum, to: sharedReverb, format: renderFormat)
+        engine.connect(sharedReverb, to: mainMixer, format: renderFormat)
+        engine.connect(delaySum, to: sharedDelay, format: renderFormat)
+        engine.connect(sharedDelay, to: mainMixer, format: renderFormat)
+
+        var groupMixers: [UUID: AVAudioMixerNode] = [:]
+        func destination(for track: Track) -> AVAudioNode {
+            guard let gid = track.groupID else { return mainMixer }
+            if let existing = groupMixers[gid] { return existing }
+            let bus = AVAudioMixerNode()
+            engine.attach(bus)
+            engine.connect(bus, to: mainMixer, format: renderFormat)
+            let group = groups.first { $0.id == gid }
+            bus.outputVolume = (group?.muted == true) ? 0 : (group?.volume ?? 1)
+            groupMixers[gid] = bus
+            return bus
+        }
+
+        struct Built {
+            var track: Track
+            var player: AVAudioPlayerNode?
+            var latency: TimeInterval
+        }
+        var built: [Built] = []
+        var pendingMIDI: [(events: [MIDISupport.Event], index: Int)] = []
 
         for track in tracks {
             let mixer = AVAudioMixerNode()
@@ -56,12 +93,11 @@ enum AudioExporter {
                                           componentSubType: kAudioUnitSubType_DynamicsProcessor,
                                           componentManufacturer: kAudioUnitManufacturer_Apple,
                                           componentFlags: 0, componentFlagsMask: 0))
-            let reverb = AVAudioUnitReverb()
-            reverb.loadFactoryPreset(.mediumHall)
-            reverb.wetDryMix = track.reverb * 100
-            let delay = AVAudioUnitDelay()
-            delay.delayTime = 0.33; delay.feedback = 30; delay.wetDryMix = track.delay * 100
-            [mixer, eq, comp, reverb, delay].forEach { engine.attach($0) }
+            let reverbSend = AVAudioMixerNode()
+            let delaySend = AVAudioMixerNode()
+            reverbSend.outputVolume = track.reverb
+            delaySend.outputVolume = track.delay
+            [mixer, eq, comp, reverbSend, delaySend].forEach { engine.attach($0) }
             let threshold: Float = track.compress <= 0 ? 20 : 20 - track.compress * 50
             AudioUnitSetParameter(comp.audioUnit, kDynamicsProcessorParam_Threshold, kAudioUnitScope_Global, 0, threshold, 0)
             AudioUnitSetParameter(comp.audioUnit, kDynamicsProcessorParam_HeadRoom, kAudioUnitScope_Global, 0, 5, 0)
@@ -70,12 +106,15 @@ enum AudioExporter {
 
             // Source: a synth (instrument track) or a player (audio track) → mixer.
             var player: AVAudioPlayerNode?
+            var sourceLatency: TimeInterval = 0
             if track.isInstrument, let synth = MIDISupport.makeInstrument(for: track) {
                 engine.attach(synth)
                 engine.connect(synth, to: mixer, format: renderFormat)
                 synths.append((synth, track.program))
-                midiEvents += MIDISupport.events(for: track.notes, au: synth.audioUnit,
-                                                 channel: track.midiChannel, from: from, sampleRate: sampleRate)
+                sourceLatency = synth.auAudioUnit.latency
+                pendingMIDI.append((MIDISupport.events(for: track.notes, au: synth.audioUnit,
+                                                       channel: track.midiChannel, from: from, sampleRate: sampleRate),
+                                    built.count))
             } else {
                 let node = AVAudioPlayerNode()
                 engine.attach(node)
@@ -85,42 +124,62 @@ enum AudioExporter {
                 player = node
             }
 
-            // mixer → eq → comp → reverb → delay → [plugins…] → main.
+            // mixer → eq → comp → [plugins…] → group or master, plus post-fader sends.
             engine.connect(mixer, to: eq, format: renderFormat)
             engine.connect(eq, to: comp, format: renderFormat)
-            engine.connect(comp, to: reverb, format: renderFormat)
-            engine.connect(reverb, to: delay, format: renderFormat)
-            var tail: AVAudioNode = delay
+            engine.connect(reverbSend, to: reverbSum, format: renderFormat)
+            engine.connect(delaySend, to: delaySum, format: renderFormat)
+            var tail: AVAudioNode = comp
+            var latency = sourceLatency
             for ref in track.plugins {
                 guard let plugin = PluginHost.instantiate(ref) else { continue }
                 engine.attach(plugin)
                 engine.connect(tail, to: plugin, format: renderFormat)
                 tail = plugin
+                latency += plugin.auAudioUnit.latency
             }
-            engine.connect(tail, to: mainMixer, format: renderFormat)
+            let dest = destination(for: track)
+            let destBus = (dest as? AVAudioMixerNode)?.nextAvailableInputBus ?? 0
+            engine.connect(tail, to: [
+                AVAudioConnectionPoint(node: dest, bus: destBus),
+                AVAudioConnectionPoint(node: reverbSend, bus: 0),
+                AVAudioConnectionPoint(node: delaySend, bus: 0)
+            ], fromBus: 0, format: renderFormat)
 
             let audible = soloing ? track.isSoloed : !track.isMuted
-            mixer.outputVolume = audible ? track.volume : 0
+            let group = track.groupID.flatMap { gid in groups.first { $0.id == gid } }
+            mixer.outputVolume = audible && group?.muted != true ? track.volume : 0
             mixer.pan = track.pan
             if track.hasAutomation {
                 automated.append(Automated(track: track, mixer: mixer, eq: eq,
-                                           reverb: reverb, delay: delay, audible: audible))
+                                           reverbSend: reverbSend, delaySend: delaySend, audible: audible))
             }
+            built.append(Built(track: track, player: player, latency: latency))
+            if let player { players.append(player) }
+        }
 
-            if let player {
-                for clip in track.clips {
-                    guard !clip.muted, let file = try? AVAudioFile(forReading: clip.asset.url) else { continue }
-                    let fileRate = file.processingFormat.sampleRate
-                    guard clip.startTime + clip.duration > from else { continue }
-                    let intoClip = max(0, from - clip.startTime)
-                    let startFrame = AVAudioFramePosition((clip.offset + intoClip) * fileRate)
+        let delays = compensationDelays(built.map(\.latency))
+        for (index, item) in built.enumerated() {
+            guard let player = item.player else { continue }
+            let delay = delays[index]
+            for clip in item.track.clips {
+                guard !clip.muted, let file = try? AVAudioFile(forReading: clip.asset.url) else { continue }
+                let fileRate = file.processingFormat.sampleRate
+                let slices = compSlices(comp: clip.comp, takes: clip.takes, activeTake: clip.activeTake,
+                                        clipOffset: clip.offset, clipDuration: clip.duration)
+                for slice in slices {
+                    let sliceStart = clip.startTime + slice.timelineOffset
+                    let sliceEnd = sliceStart + slice.duration
+                    guard sliceEnd > from else { continue }
+                    let intoSlice = max(0, from - sliceStart)
+                    let startFrame = AVAudioFramePosition((slice.assetOffset + intoSlice) * fileRate)
                     let available = file.length - startFrame
                     guard available > 0 else { continue }
-                    let frames = AVAudioFrameCount(max(0, min((clip.duration - intoClip) * fileRate, Double(available))))
+                    let frames = AVAudioFrameCount(max(0, min((slice.duration - intoSlice) * fileRate, Double(available))))
                     guard frames > 0 else { continue }
-                    let whenSeconds = max(0, clip.startTime - from)
+                    let whenSeconds = delay + max(0, sliceStart - from)
                     let when = AVAudioTime(sampleTime: AVAudioFramePosition(whenSeconds * sampleRate), atRate: sampleRate)
-                    let fadeIn = max(0, clip.fadeIn - intoClip)
+                    let fadeIn = max(0, clip.fadeIn - slice.timelineOffset - intoSlice)
                     if let buffer = ClipBuffer.faded(file: file, startFrame: startFrame, frames: frames,
                                                      fadeInFrames: Int(fadeIn * fileRate),
                                                      fadeOutFrames: Int(clip.fadeOut * fileRate),
@@ -128,7 +187,14 @@ enum AudioExporter {
                         player.scheduleBuffer(buffer, at: when, options: [], completionHandler: nil)
                     }
                 }
-                players.append(player)
+            }
+        }
+        for pending in pendingMIDI {
+            let shift = AVAudioFramePosition((delays[pending.index] * sampleRate).rounded())
+            midiEvents += pending.events.map { event in
+                var moved = event
+                moved.sample += shift
+                return moved
             }
         }
 
@@ -178,8 +244,8 @@ enum AudioExporter {
                     a.mixer.outputVolume = a.audible ? automationValue(t.volumeAutomation, at: time, default: t.volume) : 0
                 }
                 if !t.panAutomation.isEmpty { a.mixer.pan = automationValue(t.panAutomation, at: time, default: t.pan) }
-                if !t.reverbAutomation.isEmpty { a.reverb.wetDryMix = automationValue(t.reverbAutomation, at: time, default: t.reverb) * 100 }
-                if !t.delayAutomation.isEmpty { a.delay.wetDryMix = automationValue(t.delayAutomation, at: time, default: t.delay) * 100 }
+                if !t.reverbAutomation.isEmpty { a.reverbSend.outputVolume = automationValue(t.reverbAutomation, at: time, default: t.reverb) }
+                if !t.delayAutomation.isEmpty { a.delaySend.outputVolume = automationValue(t.delayAutomation, at: time, default: t.delay) }
                 if !t.eqLowAutomation.isEmpty { a.eq.bands[0].gain = automationValue(t.eqLowAutomation, at: time, default: t.eqLow) }
                 if !t.eqMidAutomation.isEmpty { a.eq.bands[1].gain = automationValue(t.eqMidAutomation, at: time, default: t.eqMid) }
                 if !t.eqHighAutomation.isEmpty { a.eq.bands[2].gain = automationValue(t.eqHighAutomation, at: time, default: t.eqHigh) }

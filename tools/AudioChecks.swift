@@ -327,6 +327,28 @@ struct AudioChecks {
                   && abs((readBack!.tempo) - 120) < 1
                   && abs((readBack!.notes[2].start) - 1.0) < 0.01
                   && abs((readBack!.notes[2].duration) - 1.0) < 0.02)
+        let song = MIDIFile.readSong(midiData)
+        let songNote = song?.parts.first?.notes.last
+        check("MIDI song import keeps tempo and beats",
+              song != nil && abs((song?.tempo ?? 0) - 120) < 1 && song?.parts.count == 1
+                  && songNote?.pitch == 67
+                  && abs((songNote?.startBeat ?? -1) - 2) < 0.02
+                  && abs((songNote?.durationBeats ?? -1) - 2) < 0.02)
+        let beats = secondsToBeats(2, base: 120, points: [])
+        let back = beatsToSeconds(beats, base: 120, points: [])
+        let doubled = beatsToSeconds(4, base: 120, points: [TempoPoint(time: 1, bpm: 240, beat: 2)])
+        check("musical time follows the tempo map both ways",
+              abs(beats - 4) < 0.01 && abs(back - 2) < 0.01 && abs(doubled - 1.5) < 0.02)
+        let delays = compensationDelays([0.010, 0.040, 0])
+        check("plugin delay lines tracks up to the slowest insert",
+              delays.count == 3 && abs(delays[0] - 0.030) < 1e-9 && delays[1] == 0 && abs(delays[2] - 0.040) < 1e-9)
+        let compTakes = [Take(offset: 0, duration: 2, name: "A"), Take(offset: 2, duration: 2, name: "B")]
+        let slices = compSlices(comp: [CompSegment(start: 0.5, duration: 0.5, take: 1)],
+                                takes: compTakes, activeTake: 0, clipOffset: 0, clipDuration: 2)
+        check("a swipe comp keeps the active take around the edit",
+              slices.count == 3 && abs(slices[0].duration - 0.5) < 1e-9
+                  && abs(slices[1].assetOffset - 2.5) < 1e-9
+                  && abs(slices[2].timelineOffset - 1) < 1e-9)
 
         // W5) Musical typing maps the keyboard to MIDI (A=C4=60, J=B4=71 at octave 4).
         let mtA = MusicalTyping.pitch(keyCode: 0, octave: 4)     // A → C4
