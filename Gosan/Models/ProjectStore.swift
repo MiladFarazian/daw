@@ -2552,7 +2552,8 @@ final class ProjectStore: ObservableObject {
 
     /// Stereo bounce through the live master strip. A wet mix keeps 2.5 s of tail.
     /// Track and stem bounces call `AudioExporter.render` directly so they stay pre-master.
-    private static func renderMix(tracks: [Track], duration: TimeInterval, to url: URL,
+    /// Nonisolated so a detached export task can call it without hopping to the main actor.
+    private nonisolated static func renderMix(tracks: [Track], duration: TimeInterval, to url: URL,
                                   from: TimeInterval = 0, aac: Bool = false,
                                   masterVolume: Float,
                                   eq: (low: Float, mid: Float, high: Float)) throws {
