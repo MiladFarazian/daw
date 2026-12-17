@@ -1,15 +1,32 @@
 import SwiftUI
 
 /// The Melody Maker: writes a singable topline over the chords already in your project.
-/// Dial density and motion, hit New Melody until one sticks — no note-writing required.
+/// Dial density and motion, hit New Melody until one sticks, then narrow the range or
+/// space the line — no note-writing required.
 struct MelodyMakerView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
     let trackID: UUID
 
+    /// 0 pulls pitches toward the median; 1 leaves the line that was generated.
+    @State private var range: Double = 1
+    /// Pitch of each note before Range moved it, so Wide can put that pitch back.
+    @State private var pitchBaseline: [UUID: Int] = [:]
+
     private var track: Track? { project.tracks.first { $0.id == trackID } }
     private var sources: [Track] { project.chordSources(excluding: trackID) }
-    private func regen() { if let t = track { project.applyMelody(on: t) } }
+
+    /// New line from the generator. When the notes are actually replaced, Range starts wide
+    /// again against those new pitches.
+    private func regen() {
+        let previous = track?.notes.map(\.id) ?? []
+        if let t = track { project.applyMelody(on: t) }
+        let written = track?.notes.map(\.id) ?? []
+        guard written != previous else { return }
+        range = 1
+        pitchBaseline = [:]
+        captureBaseline()
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -40,6 +57,17 @@ struct MelodyMakerView: View {
                     .fixedSize()
                     .onChange(of: project.melodySettings.register) { _ in regen() }
 
+                Text("Shape the line")
+                    .font(.system(size: 12, weight: .semibold))
+                    .padding(.top, 2)
+                rangeKnob()
+                VStack(alignment: .leading, spacing: 2) {
+                    Button { spaceLine() } label: { Label("Space", systemImage: "arrow.left.and.right") }
+                        .disabled(!canSpace)
+                    Text("drops every other short note")
+                        .font(.system(size: 9)).foregroundStyle(.tertiary)
+                }
+
                 MelodyPreview(notes: track?.notes ?? [], secPerBar: secPerBar, register: project.melodySettings.register)
                     .frame(height: 64)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.06)))
@@ -59,9 +87,70 @@ struct MelodyMakerView: View {
         }
         .padding(20)
         .frame(width: 480)
+        .onAppear { captureBaseline() }
     }
 
     private var secPerBar: Double { Double(project.beatsPerBar) * 60.0 / max(1, project.tempo) }
+    private var secondsPerBeat: Double { 60.0 / max(1, project.tempo) }
+
+    private var canSpace: Bool {
+        guard let notes = track?.notes, !notes.isEmpty else { return false }
+        return !MelodyShape.notesToDrop(notes, secondsPerBeat: secondsPerBeat).isEmpty
+    }
+
+    private var rangeReadout: String {
+        switch MelodyShape.pullSteps(range: range) {
+        case 0: return "wide"
+        case 1: return "1 step"
+        default: return "2 steps"
+        }
+    }
+
+    /// Remember pitches Range has not rewritten yet. Later calls keep those, and pick up
+    /// notes that showed up since (a fresh melody), dropping ids that are gone.
+    private func captureBaseline() {
+        guard let notes = track?.notes else { return }
+        let live = Set(notes.map(\.id))
+        pitchBaseline = pitchBaseline.filter { live.contains($0.key) }
+        for note in notes where pitchBaseline[note.id] == nil {
+            pitchBaseline[note.id] = note.pitch
+        }
+    }
+
+    /// Pull the notes already on the track toward their median. Wide writes the baseline back.
+    private func applyRange() {
+        guard let t = track, !t.notes.isEmpty else { return }
+        captureBaseline()
+        let notes = t.notes
+        let bases = notes.map { pitchBaseline[$0.id] ?? $0.pitch }
+        let shaped = MelodyShape.shapedPitches(bases, range: range)
+        for (note, pitch) in zip(notes, shaped) where note.pitch != pitch {
+            project.updateNote(note, on: t) { $0.pitch = pitch }
+        }
+    }
+
+    /// Drop every other short note through the existing delete, so the line breathes.
+    private func spaceLine() {
+        guard let t = track else { return }
+        let drop = MelodyShape.notesToDrop(t.notes, secondsPerBeat: secondsPerBeat)
+        for note in drop {
+            project.deleteNote(note, from: t)
+        }
+    }
+
+    private func rangeKnob() -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack {
+                Text("Range").font(.system(size: 12, weight: .semibold))
+                Spacer()
+                Text(rangeReadout).font(.caption).foregroundStyle(.secondary)
+            }
+            Slider(value: $range, in: 0...1) { editing in if !editing { applyRange() } }
+                .disabled(track?.notes.isEmpty ?? true)
+            HStack { Text("narrow"); Spacer(); Text("wide") }
+                .font(.system(size: 9)).foregroundStyle(.tertiary)
+        }
+    }
 
     private func knob(_ title: String, low: String, high: String, value: Binding<Double>) -> some View {
         VStack(alignment: .leading, spacing: 2) {
