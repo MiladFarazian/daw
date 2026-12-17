@@ -20,10 +20,14 @@ struct BassPlayerView: View {
     private func regen() {
         BassGhostHold.amount = ghostAmount
         guard let t = track else { return }
-        project.applyBassPlayer(on: t)
-        guard ghostAmount != .off, !sources.isEmpty, let written = track else { return }
-        for note in bassGhostNotes(written.notes, amount: ghostAmount, secPerBar: secPerBar) {
-            project.addNote(note, to: written)
+        let amount = ghostAmount
+        let bar = secPerBar
+        project.perform {
+            self.project.applyBassPlayer(on: t)
+            guard amount != .off, !self.sources.isEmpty, let written = self.track else { return }
+            for note in bassGhostNotes(written.notes, amount: amount, secPerBar: bar) {
+                self.project.addNote(note, to: written)
+            }
         }
     }
 

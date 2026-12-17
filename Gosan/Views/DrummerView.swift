@@ -35,11 +35,13 @@ struct DrummerView: View {
         defer { regenerating = false }
 
         let every = Self.fillChoices.contains(fillEvery) ? fillEvery : 4
-        project.drummerSettings.fillEvery = 0
-        project.applyDrummer(on: t)
-        project.drummerSettings.fillEvery = every
-        guard every >= 2, let fresh = track else { return }
-        applyFill(on: fresh, every: every)
+        project.perform {
+            self.project.drummerSettings.fillEvery = 0
+            self.project.applyDrummer(on: t)
+            self.project.drummerSettings.fillEvery = every
+            guard every >= 2, let fresh = self.track else { return }
+            self.applyFill(on: fresh, every: every)
+        }
     }
 
     /// Retune the hits `drumFillPlan` chose. `updateNote` can change pitch; it cannot

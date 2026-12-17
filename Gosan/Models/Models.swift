@@ -765,6 +765,12 @@ struct SongSection: Equatable {
                     drumComplexity: 0.35, intensity: 0.55, melodyDensity: 0)
     ]
 
+    /// Same section, with a new bar count. Dynamics stay; only the length changes.
+    func withBars(_ bars: Int) -> SongSection {
+        SongSection(name: name, bars: min(32, max(1, bars)), bass: bass, melody: melody, drums: drums,
+                    drumComplexity: drumComplexity, intensity: intensity, melodyDensity: melodyDensity)
+    }
+
     /// The starting bar of each section (cumulative), plus the total length. Pure.
     static func layout(_ form: [SongSection]) -> (starts: [Int], totalBars: Int) {
         var starts: [Int] = []

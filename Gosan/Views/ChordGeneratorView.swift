@@ -80,10 +80,11 @@ struct ChordGeneratorView: View {
             (pitch: $0.pitch, start: $0.start, duration: $0.duration, velocity: $0.velocity)
         })
         guard pitches.count == notes.count else { return }
-        var changed = false
-        for (note, pitch) in zip(notes, pitches) where pitch != note.pitch {
-            changed = true
-            project.updateNote(note, on: track) { $0.pitch = min(127, max(0, pitch)) }
+        let changed = zip(notes, pitches).contains { $0.pitch != $1 }
+        self.project.perform {
+            for (note, pitch) in zip(notes, pitches) where pitch != note.pitch {
+                self.project.updateNote(note, on: track) { $0.pitch = min(127, max(0, pitch)) }
+            }
         }
         if changed { dismiss() }
     }

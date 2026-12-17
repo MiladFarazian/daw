@@ -124,8 +124,10 @@ struct MelodyMakerView: View {
         let notes = t.notes
         let bases = notes.map { pitchBaseline[$0.id] ?? $0.pitch }
         let shaped = MelodyShape.shapedPitches(bases, range: range)
-        for (note, pitch) in zip(notes, shaped) where note.pitch != pitch {
-            project.updateNote(note, on: t) { $0.pitch = pitch }
+        project.perform {
+            for (note, pitch) in zip(notes, shaped) where note.pitch != pitch {
+                self.project.updateNote(note, on: t) { $0.pitch = pitch }
+            }
         }
     }
 
@@ -133,8 +135,10 @@ struct MelodyMakerView: View {
     private func spaceLine() {
         guard let t = track else { return }
         let drop = MelodyShape.notesToDrop(t.notes, secondsPerBeat: secondsPerBeat)
-        for note in drop {
-            project.deleteNote(note, from: t)
+        project.perform {
+            for note in drop {
+                self.project.deleteNote(note, from: t)
+            }
         }
     }
 

@@ -476,10 +476,16 @@ final class ProjectStore: ObservableObject {
     /// Build a full multi-section arrangement (Intro → Verse → Chorus → … → Outro): the vibe's
     /// chords tiled across each section, with bass / melody / drums varied per section for
     /// dynamic contrast, plus a marker at every section. Additive.
-    func startFullSong(key: Int, vibe: SongVibe) {
+    func startFullSong(key: Int, vibe: SongVibe, sectionBars: [Int]? = nil) {
       asOneUndoStep {
         let scale: MusicScale = vibe.minor ? .minor : .major
-        let form = SongSection.defaultForm
+        let defaults = SongSection.defaultForm
+        let form: [SongSection]
+        if let sectionBars, sectionBars.count == defaults.count {
+            form = zip(defaults, sectionBars).map { section, bars in section.withBars(bars) }
+        } else {
+            form = defaults
+        }
         setTempo(vibe.tempo)
         let secPerBar = Double(beatsPerBar) * 60.0 / max(1, tempo)
         let stepDur = secPerBar / 16
@@ -494,7 +500,8 @@ final class ProjectStore: ObservableObject {
         for (i, section) in form.enumerated() {
             let t0 = Double(starts[i]) * secPerBar
             newMarkers.append(Marker(time: t0, name: section.name))
-            let degs = (0..<section.bars).map { vibe.degrees[$0 % vibe.degrees.count] }
+            let pattern = max(1, defaults[i].bars)
+            let degs = (0..<section.bars).map { vibe.degrees[($0 % pattern) % vibe.degrees.count] }
             let chords = chordProgression(root: key, scale: scale, degrees: degs, barDuration: secPerBar, octave: 4)
             keysN += shift(chords, by: t0)
 
@@ -2056,6 +2063,15 @@ final class ProjectStore: ObservableObject {
         infoMessage = "Ducked “\(tracks[ti].name)” by “\(trigger)”. Live playback follows the trigger; the bounce uses the volume lane."
     }
 
+    /// Replace a lane in one undo step. Curve bakes use this so a new shape
+    /// does not stack on the points the previous shape inserted.
+    func replaceAutomation(_ track: Track, _ lane: WritableKeyPath<Track, [AutomationPoint]>,
+                           with points: [AutomationPoint]) {
+        guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
+        recordUndo()
+        tracks[i][keyPath: lane] = points.sorted { $0.time < $1.time }
+    }
+
     func clearAutomation(_ track: Track, _ lane: WritableKeyPath<Track, [AutomationPoint]>) {
         guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
         recordUndo()
@@ -2215,6 +2231,11 @@ final class ProjectStore: ObservableObject {
         suppressUndo = true
         defer { suppressUndo = false }          // stays robust even if body traps
         body()
+    }
+
+    /// One undo step for a batch of edits (voice leading, a ripple, a curve bake).
+    func perform(_ body: @MainActor () -> Void) {
+        asOneUndoStep(body)
     }
 
     func undo() {

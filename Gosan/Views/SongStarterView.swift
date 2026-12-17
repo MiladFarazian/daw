@@ -585,30 +585,14 @@ struct SongStarterView: View {
         return "\(name) \(nth + 1)"
     }
 
-    /// Loop and an unedited full song call the existing sketch APIs unchanged.
-    /// `startFullSong` has no per-section length (it always uses
-    /// `SongSection.defaultForm`), so a changed form is expanded into one chord
-    /// degree per bar — extra bars repeat that section's chord degrees — and
-    /// passed on the vibe to `startSong`, which already plays `vibe.degrees`
-    /// as one bar each.
+    /// A full song always goes through the arrangement: markers and the quieter
+    /// intro / bigger chorus stay, and a changed bar count repeats that section's chords.
     private func generateSketch() {
-        if sketchFullSong, !sketchMatchesLayout() {
-            let chosen = resolvedSectionBars()
-            let form: [(section: SongSection, bars: Int)] = zip(SongSection.defaultForm, chosen).map { pair in
-                (section: pair.0, bars: pair.1)
-            }
-            let degrees = expandSectionLengths(form, degrees: vibe.degrees)
-            if !degrees.isEmpty {
-                project.startSong(key: key, vibe: replacingDegrees(vibe, with: degrees))
-                return
-            }
+        if sketchFullSong {
+            project.startFullSong(key: key, vibe: vibe, sectionBars: resolvedSectionBars())
+        } else {
+            project.startSong(key: key, vibe: vibe)
         }
-        if sketchFullSong { project.startFullSong(key: key, vibe: vibe) }
-        else { project.startSong(key: key, vibe: vibe) }
-    }
-
-    private func sketchMatchesLayout() -> Bool {
-        resolvedSectionBars() == defaultSectionBars()
     }
 }
 

@@ -78,6 +78,11 @@ private struct AutomationLane: View {
     let pps: CGFloat
 
     @State private var curve: AutomationCurve = .linear
+    /// Corners the current curve was built from. Empty means the points on
+    /// screen are the corners. Switching curves rebuilds from these, so a
+    /// second shape does not stack on the samples of the first.
+    @State private var anchors: [AutomationPoint] = []
+    @State private var ignoreCurveChange = false
 
     var body: some View {
         let width = CGFloat(duration) * pps
@@ -93,9 +98,15 @@ private struct AutomationLane: View {
                 .pickerStyle(.segmented)
                 .controlSize(.small)
                 .frame(maxWidth: 340)
-                .disabled(points.count < 2)
-                .help("Add at least two points. Ease and S-curve then insert about eight points on each segment so playback follows the bend. Linear leaves the lane unchanged.")
-                .onChange(of: curve) { _, newCurve in bake(newCurve) }
+                .disabled(points.count < 2 && anchors.count < 2)
+                .help("Ease and S-curve bend each segment. Picking another shape rebuilds from the same corners. Linear puts those corners back. Editing a point keeps your edit and clears the shape.")
+                .onChange(of: curve) { _, newCurve in
+                    if ignoreCurveChange {
+                        ignoreCurveChange = false
+                        return
+                    }
+                    bake(newCurve)
+                }
                 Spacer()
                 Button("Clear") { project.clearAutomation(track, lane) }
                     .controlSize(.small).disabled(points.isEmpty)
@@ -120,7 +131,8 @@ private struct AutomationLane: View {
 
                 // breakpoints (drag to move; right-click to delete)
                 ForEach(points) { pt in
-                    AutomationDot(point: pt, lane: lane, track: track, range: range, height: height, pps: pps)
+                    AutomationDot(point: pt, lane: lane, track: track, range: range, height: height, pps: pps,
+                                  onEdit: { userEdited() })
                 }
             }
             .frame(width: width, height: height)
@@ -128,6 +140,7 @@ private struct AutomationLane: View {
             .gesture(SpatialTapGesture().onEnded { value in
                 let time = max(0, Double(value.location.x / pps))
                 let v = valueFor(value.location.y, range: range, height: height)
+                userEdited()
                 project.addAutomationPoint(track, lane, time: time, value: v)
             })
         }
@@ -136,15 +149,36 @@ private struct AutomationLane: View {
         }
     }
 
-    /// Insert interior breakpoints for Ease or S-curve. Existing points stay put.
+    /// A drag, delete, or new point keeps that edit and drops the remembered corners,
+    /// so Linear does not throw the edit away.
+    private func userEdited() {
+        anchors = []
+        guard curve != .linear else { return }
+        ignoreCurveChange = true
+        curve = .linear
+    }
+
+    /// Rebuild the lane from its corners. Linear writes the corners back.
+    /// Ease and S-curve replace the lane, so a second shape does not stack.
     private func bake(_ newCurve: AutomationCurve) {
-        guard newCurve != .linear, points.count >= 2 else {
+        let source = anchors.isEmpty ? points : anchors
+        guard source.count >= 2 else {
             if newCurve != .linear, curve != .linear { curve = .linear }
             return
         }
-        let samples = automationCurvePoints(points, curve: newCurve)
+        if newCurve == .linear {
+            project.replaceAutomation(track, lane, with: source)
+            anchors = []
+            return
+        }
+        if anchors.isEmpty { anchors = source }
+        let samples = automationCurvePoints(source, curve: newCurve)
+        var next = source
         for sample in samples {
-            project.addAutomationPoint(track, lane, time: sample.time, value: sample.value)
+            next.append(AutomationPoint(time: sample.time, value: sample.value))
+        }
+        project.perform {
+            self.project.replaceAutomation(track, lane, with: next)
         }
     }
 
@@ -167,6 +201,7 @@ private struct AutomationDot: View {
     let range: ClosedRange<Float>
     let height: CGFloat
     let pps: CGFloat
+    var onEdit: () -> Void = {}
     @State private var drag: CGSize = .zero
 
     private var baseX: CGFloat { CGFloat(point.time) * pps }
@@ -189,12 +224,16 @@ private struct AutomationDot: View {
                         let yy = baseY + value.translation.height
                         let t = Float(1 - max(0, min(height, yy)) / height)
                         let newValue = range.lowerBound + t * (range.upperBound - range.lowerBound)
+                        onEdit()
                         project.moveAutomationPoint(point, track, lane, time: newTime, value: newValue)
                         drag = .zero
                     }
             )
             .contextMenu {
-                Button(role: .destructive) { project.removeAutomationPoint(point, track, lane) } label: {
+                Button(role: .destructive) {
+                    onEdit()
+                    project.removeAutomationPoint(point, track, lane)
+                } label: {
                     Label("Delete Point", systemImage: "trash")
                 }
             }
