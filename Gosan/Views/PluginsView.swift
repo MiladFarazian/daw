@@ -4,7 +4,7 @@ import AppKit
 import CoreAudioKit
 
 /// Manage a track's inserted Audio Unit plugins: add from the installed list,
-/// remove, and open each plugin's native editor.
+/// reorder, remove, and open each plugin's native editor.
 struct PluginsView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
@@ -45,6 +45,18 @@ struct PluginsView: View {
                             Image(systemName: "puzzlepiece.extension.fill").foregroundStyle(.secondary)
                             Text(ref.name)
                             Spacer()
+                            Button { project.movePlugin(at: index, by: -1, on: track) } label: {
+                                Image(systemName: "arrow.up")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == 0)
+                            .help("Move Up")
+                            Button { project.movePlugin(at: index, by: 1, on: track) } label: {
+                                Image(systemName: "arrow.down")
+                            }
+                            .buttonStyle(.borderless)
+                            .disabled(index == track.plugins.count - 1)
+                            .help("Move Down")
                             Button("Open") { openPlugin = OpenPlugin(id: index, name: ref.name) }
                             Button(role: .destructive) { project.removePlugin(at: index, from: track) } label: {
                                 Image(systemName: "trash")

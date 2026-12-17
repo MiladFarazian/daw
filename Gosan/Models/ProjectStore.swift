@@ -2081,6 +2081,18 @@ final class ProjectStore: ObservableObject {
         engine.reload(tracks: tracks)
     }
 
+    /// Swap this insert with the plugin `offset` slots away (-1 up, +1 down).
+    /// Chain order follows array order. One undo step, then the engine rebuilds.
+    func movePlugin(at index: Int, by offset: Int, on track: Track) {
+        guard let i = tracks.firstIndex(where: { $0.id == track.id }) else { return }
+        let j = index + offset
+        guard tracks[i].plugins.indices.contains(index),
+              tracks[i].plugins.indices.contains(j) else { return }
+        recordUndo()
+        tracks[i].plugins.swapAt(index, j)
+        engine.reload(tracks: tracks)   // rebuild the chain in the new order
+    }
+
     func pluginUnit(trackID: UUID, index: Int) -> AVAudioUnit? {
         engine.pluginUnit(trackID: trackID, index: index)
     }
