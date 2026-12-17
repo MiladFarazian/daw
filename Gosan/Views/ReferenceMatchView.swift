@@ -147,8 +147,9 @@ struct ReferenceMatchView: View {
     /// Energy shares are power. `setMasterEQ` takes dB, so each band moves by
     /// 10·log10(reference / yours) from the EQ at open, clamped to the mixer’s −12…12.
     private func matchedGain(_ current: Float, from yours: Float, to reference: Float) -> Float {
-        let floor = 0.005
-        let db = 10 * log10(Double(max(reference, floor) / max(yours, floor)))
+        let floor: Float = 0.005
+        let ratio = Double(max(reference, floor) / max(yours, floor))
+        let db = 10.0 * log10(ratio)
         return min(12, max(-12, current + Float(db)))
     }
 }
