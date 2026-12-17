@@ -62,11 +62,12 @@ struct TransportBar: View {
                     }
                 }
 
-                // LCD time + tempo — fixedSize + lineLimit so it can never wrap/shrink.
+                // LCD: seconds, bar.beat.tick, tempo. fixedSize + lineLimit so it never wraps.
                 HStack(spacing: 8) {
                     Text(timecode(project.currentTime))
                         .font(.system(size: 14, weight: .medium, design: .monospaced))
                         .foregroundStyle(lcd).lineLimit(1)
+                    BarsBeatsField()
                     Text("\(Int(project.tempo)) BPM")
                         .font(.system(size: 9, weight: .medium, design: .monospaced))
                         .foregroundStyle(lcd.opacity(0.8)).lineLimit(1)
