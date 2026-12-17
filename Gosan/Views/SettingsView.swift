@@ -3,6 +3,7 @@ import SwiftUI
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var taste: TasteEngine
+    @State private var showShortcuts = false
 
     var body: some View {
         Form {
@@ -46,9 +47,15 @@ struct SettingsView: View {
                 Button("Reset taste profile", role: .destructive) { taste.reset() }
                     .disabled(taste.profile.keepCount == 0 && taste.profile.rejectCount == 0)
             }
+            Section {
+                Button("Keyboard shortcuts") { showShortcuts = true }
+            }
         }
         .formStyle(.grouped)
         .frame(width: 480, height: 380)
+        .sheet(isPresented: $showShortcuts) {
+            ShortcutSheet()
+        }
     }
 
     private func workflowPicker(_ label: String, _ binding: Binding<String>) -> some View {
