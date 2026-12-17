@@ -1,7 +1,9 @@
 import SwiftUI
 
-/// Draw volume + pan automation envelopes for a track. Click empty space to add a
-/// breakpoint; click a point to delete it. Linear between points; flat outside.
+/// Draw volume, pan, send, and EQ automation for a track. Click empty space to add a
+/// breakpoint, drag a point to move it, right-click to delete it. Playback is linear
+/// between breakpoints and flat outside; Ease and S-curve bake extra breakpoints so
+/// that line follows the bend. Linear leaves the lane unchanged.
 struct AutomationView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
@@ -33,20 +35,27 @@ struct AutomationView: View {
             ScrollView([.vertical, .horizontal]) {
                 VStack(alignment: .leading, spacing: 12) {
                     if let track {
-                        lane("Volume", lane: \.volumeAutomation, range: 0...1, defaultValue: track.volume,
-                             points: track.volumeAutomation, track: track)
-                        lane("Pan (L … R)", lane: \.panAutomation, range: -1...1, defaultValue: track.pan,
-                             points: track.panAutomation, track: track)
-                        lane("Reverb", lane: \.reverbAutomation, range: 0...1, defaultValue: track.reverb,
-                             points: track.reverbAutomation, track: track)
-                        lane("Delay", lane: \.delayAutomation, range: 0...1, defaultValue: track.delay,
-                             points: track.delayAutomation, track: track)
-                        lane("EQ Low (dB)", lane: \.eqLowAutomation, range: -12...12, defaultValue: track.eqLow,
-                             points: track.eqLowAutomation, track: track)
-                        lane("EQ Mid (dB)", lane: \.eqMidAutomation, range: -12...12, defaultValue: track.eqMid,
-                             points: track.eqMidAutomation, track: track)
-                        lane("EQ High (dB)", lane: \.eqHighAutomation, range: -12...12, defaultValue: track.eqHigh,
-                             points: track.eqHighAutomation, track: track)
+                        AutomationLane(title: "Volume", lane: \.volumeAutomation, range: 0...1,
+                                       defaultValue: track.volume, points: track.volumeAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "Pan (L … R)", lane: \.panAutomation, range: -1...1,
+                                       defaultValue: track.pan, points: track.panAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "Reverb", lane: \.reverbAutomation, range: 0...1,
+                                       defaultValue: track.reverb, points: track.reverbAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "Delay", lane: \.delayAutomation, range: 0...1,
+                                       defaultValue: track.delay, points: track.delayAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "EQ Low (dB)", lane: \.eqLowAutomation, range: -12...12,
+                                       defaultValue: track.eqLow, points: track.eqLowAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "EQ Mid (dB)", lane: \.eqMidAutomation, range: -12...12,
+                                       defaultValue: track.eqMid, points: track.eqMidAutomation,
+                                       track: track, duration: duration, pps: pps)
+                        AutomationLane(title: "EQ High (dB)", lane: \.eqHighAutomation, range: -12...12,
+                                       defaultValue: track.eqHigh, points: track.eqHighAutomation,
+                                       track: track, duration: duration, pps: pps)
                     }
                 }
                 .padding(12)
@@ -54,16 +63,39 @@ struct AutomationView: View {
         }
         .frame(minWidth: 640, minHeight: 420)
     }
+}
 
-    @ViewBuilder
-    private func lane(_ title: String, lane: WritableKeyPath<Track, [AutomationPoint]>,
-                      range: ClosedRange<Float>, defaultValue: Float,
-                      points: [AutomationPoint], track: Track) -> some View {
+/// One envelope. Ease and S-curve insert interior breakpoints; the dots stay draggable.
+private struct AutomationLane: View {
+    @EnvironmentObject var project: ProjectStore
+    let title: String
+    let lane: WritableKeyPath<Track, [AutomationPoint]>
+    let range: ClosedRange<Float>
+    let defaultValue: Float
+    let points: [AutomationPoint]
+    let track: Track
+    let duration: TimeInterval
+    let pps: CGFloat
+
+    @State private var curve: AutomationCurve = .linear
+
+    var body: some View {
         let width = CGFloat(duration) * pps
         let height: CGFloat = 84
         VStack(alignment: .leading, spacing: 4) {
-            HStack {
+            HStack(spacing: 8) {
                 Text(title).font(.subheadline.weight(.medium))
+                Picker("Curve", selection: $curve) {
+                    ForEach(AutomationCurve.allCases) { shape in
+                        Text(shape.rawValue).tag(shape)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .controlSize(.small)
+                .frame(maxWidth: 340)
+                .disabled(points.count < 2)
+                .help("Add at least two points. Ease and S-curve then insert about eight points on each segment so playback follows the bend. Linear leaves the lane unchanged.")
+                .onChange(of: curve) { _, newCurve in bake(newCurve) }
                 Spacer()
                 Button("Clear") { project.clearAutomation(track, lane) }
                     .controlSize(.small).disabled(points.isEmpty)
@@ -98,6 +130,21 @@ struct AutomationView: View {
                 let v = valueFor(value.location.y, range: range, height: height)
                 project.addAutomationPoint(track, lane, time: time, value: v)
             })
+        }
+        .onChange(of: points.count) { _, count in
+            if count < 2, curve != .linear { curve = .linear }
+        }
+    }
+
+    /// Insert interior breakpoints for Ease or S-curve. Existing points stay put.
+    private func bake(_ newCurve: AutomationCurve) {
+        guard newCurve != .linear, points.count >= 2 else {
+            if newCurve != .linear, curve != .linear { curve = .linear }
+            return
+        }
+        let samples = automationCurvePoints(points, curve: newCurve)
+        for sample in samples {
+            project.addAutomationPoint(track, lane, time: sample.time, value: sample.value)
         }
     }
 
