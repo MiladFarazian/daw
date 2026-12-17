@@ -102,6 +102,7 @@ struct EditorView: View {
                     .environmentObject(preview)
             case .referenceMatch(let result):
                 ReferenceMatchView(result: result)
+                    .environmentObject(project)
                     .environmentObject(project.taste)
             }
         }
