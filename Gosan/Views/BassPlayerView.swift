@@ -2,16 +2,30 @@ import SwiftUI
 
 /// The Bass Player: locks an auto-bassline to the chords already in your project.
 /// Pick a track to follow and a feel — the bass line regenerates to match.
+/// Ghost notes add quiet octave or passing tones on the off-beats.
 struct BassPlayerView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
     let trackID: UUID
+    /// The amount isn't on BassSettings. Remember it so closing the panel doesn't
+    /// drop the choice the next time pattern, octave, or drive rewrites the part.
+    @State private var ghostAmount = BassGhostHold.amount
 
     private let patterns = ["Roots", "Octaves", "Walking", "Arpeggio", "Pump"]
 
     private var track: Track? { project.tracks.first { $0.id == trackID } }
     private var sources: [Track] { project.chordSources(excluding: trackID) }
-    private func regen() { if let t = track { project.applyBassPlayer(on: t) } }
+
+    /// Rewrite the part, then add ghosts. Apply still owns pattern, octave, and drive.
+    private func regen() {
+        BassGhostHold.amount = ghostAmount
+        guard let t = track else { return }
+        project.applyBassPlayer(on: t)
+        guard ghostAmount != .off, !sources.isEmpty, let written = track else { return }
+        for note in bassGhostNotes(written.notes, amount: ghostAmount, secPerBar: secPerBar) {
+            project.addNote(note, to: written)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
@@ -57,6 +71,14 @@ struct BassPlayerView: View {
                     }
                 }
 
+                Picker("Ghost notes", selection: $ghostAmount) {
+                    ForEach(BassGhostAmount.allCases) { amount in
+                        Text(amount.label).tag(amount)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .onChange(of: ghostAmount) { _ in regen() }
+
                 BassPreview(notes: track?.notes ?? [], secPerBar: secPerBar)
                     .frame(height: 60)
                     .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.06)))
@@ -77,6 +99,11 @@ struct BassPlayerView: View {
     }
 
     private var secPerBar: Double { Double(project.beatsPerBar) * 60.0 / max(1, project.tempo) }
+}
+
+/// Session memory for the ghost-notes control. Pure note math stays in BassGhosts.
+private enum BassGhostHold {
+    static var amount: BassGhostAmount = .off
 }
 
 /// A low-register strip of the generated bass notes over the first four bars.
