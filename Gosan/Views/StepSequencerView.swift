@@ -7,11 +7,13 @@ struct StepSequencerView: View {
     @Environment(\.dismiss) private var dismiss
     let trackID: UUID
     @State private var bars = 1
+    @State private var velocity = 110.0
 
     private var track: Track? { project.tracks.first { $0.id == trackID } }
     private var secPerBeat: Double { 60.0 / max(30, project.tempo) }
     private var stepDur: Double { secPerBeat / 4 }      // sixteenth notes
     private var steps: Int { bars * 16 }
+    private var stepVelocity: Int { min(127, max(1, Int(velocity.rounded()))) }
 
     private let drums: [(name: String, pitch: Int)] = [
         ("Kick", 36), ("Snare", 38), ("Clap", 39), ("Cl Hat", 42),
@@ -24,6 +26,13 @@ struct StepSequencerView: View {
                 Label("Step Sequencer — \(track?.name ?? "")", systemImage: "square.grid.3x3.fill").font(.headline)
                 Spacer()
                 Stepper("Bars: \(bars)", value: $bars, in: 1...4).fixedSize()
+                HStack(spacing: 4) {
+                    Image(systemName: "speaker.wave.2.fill").font(.caption2).foregroundStyle(.secondary)
+                    Slider(value: $velocity, in: 1...127, step: 1).frame(width: 70)
+                    Text("\(stepVelocity)").font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        .frame(width: 24, alignment: .trailing)
+                }
+                .fixedSize().help("Velocity for new and re-enabled steps: \(stepVelocity)")
                 if let track {
                     Menu("Patterns") {
                         ForEach(DrumPatterns.all, id: \.name) { preset in
@@ -67,32 +76,41 @@ struct StepSequencerView: View {
                 .font(.caption2).foregroundStyle(.secondary)
                 .padding(8).frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 620, minHeight: 380)
+        .frame(minWidth: 740, minHeight: 380)
     }
 
-    private func isOn(_ pitch: Int, _ step: Int) -> Bool {
-        guard let track else { return false }
+    private func stepHit(_ pitch: Int, _ step: Int) -> MIDINote? {
+        guard let track else { return nil }
         let t = Double(step) * stepDur
-        return track.notes.contains { $0.pitch == pitch && abs($0.start - t) < stepDur * 0.5 }
+        return track.notes.first { $0.pitch == pitch && abs($0.start - t) < stepDur * 0.5 }
     }
 
     private func cell(pitch: Int, step: Int) -> some View {
-        let on = isOn(pitch, step)
+        let hit = stepHit(pitch, step)
         let beatShade = (step / 4) % 2 == 0
-        return RoundedRectangle(cornerRadius: 3)
-            .fill(on ? Color.accentColor : Color.primary.opacity(beatShade ? 0.10 : 0.05))
-            .frame(width: 22, height: 22)
-            .overlay {
-                if step % 4 == 0 {
-                    RoundedRectangle(cornerRadius: 3).stroke(.secondary.opacity(0.35), lineWidth: 1)
-                }
+        let amount = Double(min(127, max(0, hit?.velocity ?? 0))) / 127.0
+        return ZStack(alignment: .bottom) {
+            RoundedRectangle(cornerRadius: 3)
+                .fill(Color.primary.opacity(beatShade ? 0.10 : 0.05))
+            if hit != nil {
+                RoundedRectangle(cornerRadius: 3)
+                    .fill(Color.accentColor.opacity(0.40 + 0.55 * amount))
+                    .frame(width: 22, height: 22 * max(0.28, amount))
             }
-            .onTapGesture {
-                guard let track else { return }
-                project.toggleStepNote(on: track, pitch: pitch, start: Double(step) * stepDur,
-                                       duration: stepDur * 0.9, velocity: 110)
-                if !on { project.auditionNote(track, pitch: pitch) }
+        }
+        .frame(width: 22, height: 22)
+        .overlay {
+            if step % 4 == 0 {
+                RoundedRectangle(cornerRadius: 3).stroke(.secondary.opacity(0.35), lineWidth: 1)
             }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture {
+            guard let track else { return }
+            project.toggleStepNote(on: track, pitch: pitch, start: Double(step) * stepDur,
+                                   duration: stepDur * 0.9, velocity: stepVelocity)
+            if hit == nil { project.auditionNote(track, pitch: pitch) }
+        }
     }
 
     private func clearAll() {
