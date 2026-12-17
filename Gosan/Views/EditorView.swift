@@ -2,7 +2,7 @@ import SwiftUI
 import AppKit
 import UniformTypeIdentifiers
 
-/// Top-level editor: transport bar over the timeline (or an empty state).
+/// Top-level editor: transport bar, a thin arrangement overview, then the timeline (or an empty state).
 struct EditorView: View {
     @EnvironmentObject var project: ProjectStore
     @EnvironmentObject var preview: PreviewPlayer
@@ -14,18 +14,23 @@ struct EditorView: View {
             TransportBar()
             Divider()
             HStack(spacing: 0) {
-                ZStack(alignment: .top) {
-                    TimelineView()
-                    if project.tracks.isEmpty {
-                        EmptyStateView()
+                VStack(spacing: 0) {
+                    ArrangementOverview()
+                    Divider()
+                    ZStack(alignment: .top) {
+                        TimelineView()
+                        if project.tracks.isEmpty {
+                            EmptyStateView()
+                        }
+                        if let s = project.fitSuggestion {
+                            FitSuggestionBanner(suggestion: s)
+                                .padding(.top, 10)
+                                .transition(.move(edge: .top).combined(with: .opacity))
+                        }
                     }
-                    if let s = project.fitSuggestion {
-                        FitSuggestionBanner(suggestion: s)
-                            .padding(.top, 10)
-                            .transition(.move(edge: .top).combined(with: .opacity))
-                    }
+                    .animation(.easeOut(duration: 0.25), value: project.fitSuggestion)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .animation(.easeOut(duration: 0.25), value: project.fitSuggestion)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if project.showLoopBrowser {
