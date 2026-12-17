@@ -200,6 +200,9 @@ struct ClipLaneView: View {
                         Button(role: .destructive) { project.deleteClip(clip, on: track) } label: {
                             Label("Delete Clip", systemImage: "trash")
                         }
+                        Button(role: .destructive) { rippleDelete(clip) } label: {
+                            Label("Ripple Delete", systemImage: "arrow.left.to.line")
+                        }
                         Button(role: .destructive) { project.deleteTrack(track) } label: {
                             Label("Delete Track", systemImage: "trash.slash")
                         }
@@ -220,6 +223,26 @@ struct ClipLaneView: View {
                 renameTarget = nil
             }
             Button("Cancel", role: .cancel) { renameTarget = nil }
+        }
+    }
+
+    /// Delete `clip`, then pull every later clip on this track back by the
+    /// removed length so the gap closes. `deleteClip` drops the track when
+    /// its last clip goes; in that case there is nothing left to move.
+    /// Each `moveClip` is its own undo step.
+    private func rippleDelete(_ clip: Clip) {
+        let shifts = rippleShifts(clipStarts: track.clips.map(\.startTime),
+                                  removedStart: clip.startTime,
+                                  removedDuration: clip.duration)
+        project.deleteClip(clip, on: track)
+        guard project.tracks.contains(where: { $0.id == track.id }) else { return }
+        for shift in shifts {
+            guard track.clips.indices.contains(shift.index) else { continue }
+            let later = track.clips[shift.index]
+            guard later.id != clip.id else { continue }
+            // moveClip takes a pixel delta and snaps. shift.delta is -duration.
+            let dx = CGFloat(shift.delta * project.pixelsPerSecond)
+            project.moveClip(later, on: track, byPixels: dx)
         }
     }
 }
