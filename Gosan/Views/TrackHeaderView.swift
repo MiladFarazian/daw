@@ -6,6 +6,14 @@ struct TrackHeaderView: View {
 
     @State private var isEditing = false
     @State private var draft = ""
+    @State private var heldPeak: Float = 0
+
+    /// Held peak, same scale as the mixer's volume readout: 20 log10, silence as −∞.
+    private var peakHoldDB: String {
+        let v = heldPeak
+        if v <= 0.0001 { return "−∞" }
+        return String(format: "%+.0f", 20 * log10(v))
+    }
 
     var body: some View {
         HStack(spacing: 10) {
@@ -20,17 +28,29 @@ struct TrackHeaderView: View {
                 .shadow(color: .black.opacity(0.15), radius: 1, y: 0.5)
 
             VStack(alignment: .leading, spacing: 5) {
-                if isEditing {
-                    TextField("Name", text: $draft)
-                        .textFieldStyle(.plain)
-                        .font(.system(size: 12, weight: .medium))
-                        .onSubmit { project.renameTrack(track, to: draft); isEditing = false }
-                } else {
-                    Text(track.name)
-                        .font(.system(size: 12, weight: .medium))
+                HStack(spacing: 6) {
+                    if isEditing {
+                        TextField("Name", text: $draft)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 12, weight: .medium))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .onSubmit { project.renameTrack(track, to: draft); isEditing = false }
+                    } else {
+                        Text(track.name)
+                            .font(.system(size: 12, weight: .medium))
+                            .lineLimit(1)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .onTapGesture(count: 2) { draft = track.name; isEditing = true }
+                            .help("Double-click to rename")
+                    }
+                    Text("\(peakHoldDB) dB")
+                        .font(.system(size: 9))
+                        .monospacedDigit()
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .onTapGesture(count: 2) { draft = track.name; isEditing = true }
-                        .help("Double-click to rename")
+                        .minimumScaleFactor(0.75)
+                        .frame(width: 44, alignment: .trailing)
+                        .help("Held peak")
                 }
                 if track.isDrumKit {
                     Button { project.activeSheet = .stepSequencer(track.id) } label: {
@@ -95,7 +115,7 @@ struct TrackHeaderView: View {
             }
             Spacer(minLength: 0)
 
-            TrackMeter(level: project.trackLevels[track.id] ?? 0)
+            TrackMeter(level: project.trackLevels[track.id] ?? 0, heldLevel: $heldPeak)
                 .frame(width: 6)
                 .padding(.vertical, 10)
         }
@@ -218,20 +238,92 @@ struct TrackHeaderView: View {
 }
 
 /// A thin vertical peak meter (green → yellow → red), filling from the bottom.
+/// A mark holds the highest level and falls back after about 1.2 seconds of lower input.
 struct TrackMeter: View {
     let level: Float   // 0...1 peak
+    let heldLevel: Binding<Float>?
+
+    /// Peak time and the latest level, off the view state so a steady meter
+    /// doesn't redraw on every clock tick.
+    private final class PeakClock {
+        var level: Float = 0
+        var lastPeak = Date()
+    }
+
+    @State private var hold: Float = 0
+    @State private var clock = PeakClock()
+
+    private let holdSeconds: TimeInterval = 1.2
+    /// Block peaks of a steady tone jitter. Within about 1 dB still counts as holding.
+    private let sustainRatio: Float = 0.89
+
+    init(level: Float, heldLevel: Binding<Float>? = nil) {
+        self.level = level
+        self.heldLevel = heldLevel
+    }
 
     var body: some View {
         GeometryReader { geo in
+            let h = geo.size.height
+            let live = CGFloat(min(1, max(0, level)))
+            let held = CGFloat(min(1, max(0, hold)))
             ZStack(alignment: .bottom) {
                 Capsule().fill(Color.black.opacity(0.22))
                 Capsule()
                     .fill(color)
-                    .frame(height: geo.size.height * CGFloat(min(1, max(0, level))))
+                    .frame(height: max(0, h * live))
+                holdMark
+                    .offset(y: -(h - 2) * held)
+                    .opacity(hold > 0.0001 ? 1 : 0)
             }
+            .clipShape(Capsule())
         }
         .animation(.linear(duration: 0.06), value: level)
-        .help("Track level")
+        .onAppear { note(level) }
+        .onChange(of: level) { _, newLevel in note(newLevel) }
+        .task { await watchHold() }
+        .help("Track level. The mark holds the peak.")
+    }
+
+    /// Black edges around a white tick, so the mark reads on the gray track and on the color fill.
+    private var holdMark: some View {
+        ZStack {
+            Rectangle().fill(Color.black.opacity(0.9))
+            Rectangle().fill(Color.white).frame(height: 1)
+        }
+        .frame(height: 2)
+    }
+
+    private func watchHold() async {
+        let peakClock = clock
+        while !Task.isCancelled {
+            do { try await Task.sleep(for: .milliseconds(50)) }
+            catch { return }
+            note(peakClock.level)
+        }
+    }
+
+    private func note(_ raw: Float) {
+        let sample = min(1, max(0, raw))
+        clock.level = sample
+        let now = Date()
+        if sample >= hold * sustainRatio {
+            clock.lastPeak = now
+            guard sample > hold else { return }
+            var transaction = Transaction()
+            transaction.disablesAnimations = true
+            withTransaction(transaction) {
+                hold = sample
+                heldLevel?.wrappedValue = sample
+            }
+            return
+        }
+        guard now.timeIntervalSince(clock.lastPeak) >= holdSeconds else { return }
+        clock.lastPeak = now
+        withAnimation(.easeOut(duration: 0.25)) {
+            hold = sample
+            heldLevel?.wrappedValue = sample
+        }
     }
 
     private var color: Color {
