@@ -25,9 +25,9 @@ struct TransportBar: View {
     private let lcd = Color(red: 0.65, green: 0.95, blue: 0.85)
 
     var body: some View {
-        // Horizontal scroll so controls never squish/wrap/truncate at small widths.
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 9) {
+        // Play, the LCD, and the create buttons stay on screen. The middle
+        // cluster scrolls so a narrow window does not hide Song Starter.
+        HStack(spacing: 9) {
                 group {  // Transport
                     iconButton("backward.end.fill", help: "Return to start") { project.seek(to: 0) }
                     Button { project.togglePlay() } label: {
@@ -77,6 +77,8 @@ struct TransportBar: View {
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.82)))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.08)))
 
+                ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 9) {
                 divider
                 group {  // Tempo
                     iconButton("metronome", active: project.metronomeEnabled, help: "Metronome") {
@@ -173,6 +175,10 @@ struct TransportBar: View {
                         project.pixelsPerSecond = min(200, project.pixelsPerSecond + 20)
                     }
                 }
+                }
+                .padding(.vertical, 8)
+                }
+                .frame(minWidth: 0, maxWidth: .infinity)
 
                 divider
                 group {  // Create / IO
@@ -226,7 +232,6 @@ struct TransportBar: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
-        }
         // Hug the content's height — otherwise the horizontal ScrollView grabs vertical
         // space and squishes the timeline.
         .frame(height: 50)

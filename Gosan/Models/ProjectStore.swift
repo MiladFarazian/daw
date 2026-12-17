@@ -3050,6 +3050,9 @@ final class ProjectStore: ObservableObject {
     }
     private var autosaveStarted = false
     private var autosaveTimer: Timer?
+    /// True while the last session is still loading. Autosave must not treat
+    /// the empty project as "nothing to keep" and delete recovery.json.
+    private var sessionRestoreInFlight = false
 
     /// Dev/screenshot hook: load a demo project and optionally open a sheet (env GOSAN_OPEN),
     /// so the agent can launch straight into any screen and capture it.
@@ -3251,7 +3254,11 @@ final class ProjectStore: ObservableObject {
            let data = try? Data(contentsOf: url),
            let document = try? JSONDecoder().decode(ProjectDocument.self, from: data),
            !document.tracks.isEmpty {
-            Task { await applyDocument(document, audioDir: nil) }
+            sessionRestoreInFlight = true
+            Task {
+                defer { sessionRestoreInFlight = false }
+                await applyDocument(document, audioDir: nil)
+            }
         }
         autosaveTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in
             Task { @MainActor in self?.autosave() }
@@ -3259,6 +3266,7 @@ final class ProjectStore: ObservableObject {
     }
 
     private func autosave() {
+        guard !sessionRestoreInFlight else { return }
         guard let url = Self.recoveryURL else { return }
         if tracks.isEmpty { removeRecovery(); return }
         if let data = try? JSONEncoder().encode(snapshotDocument(absolutePaths: true)) {

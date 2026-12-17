@@ -440,6 +440,7 @@ struct SongStarterView: View {
 
     // MARK: - Tab 2: Sketch (MIDI)
     private var sketchTab: some View {
+        VStack(spacing: 0) {
         ScrollView {
             VStack(alignment: .leading, spacing: 16) {
                 Text("Instant, offline — MIDI parts you can edit note by note.")
@@ -491,22 +492,25 @@ struct SongStarterView: View {
                 Text("Adds four new tracks; your existing tracks are left untouched.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-
-                HStack {
-                    Button {
-                        generateSketch()
-                        dismiss()
-                    } label: {
-                        Label("Generate Song", systemImage: "sparkles")
-                    }
-                    .buttonStyle(.borderedProminent)
-                    Spacer()
-                    Button("Cancel") { dismiss() }
-                }
             }
             .padding(20)
         }
-        .frame(maxHeight: 580)
+        .frame(maxHeight: 520)
+
+        HStack {
+            Button {
+                generateSketch()
+                dismiss()
+            } label: {
+                Label("Generate Song", systemImage: "sparkles")
+            }
+            .buttonStyle(.borderedProminent)
+            Spacer()
+            Button("Cancel") { dismiss() }
+        }
+        .padding(.horizontal, 20)
+        .padding(.bottom, 16)
+        }
     }
 
     /// Bars per section, shown for the full-song form. Defaults come from
