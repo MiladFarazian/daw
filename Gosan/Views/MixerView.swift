@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// A mixing console: one vertical channel strip per track + a master strip.
+/// A mixing console: one strip per summing group, then one channel strip per track, plus a master strip.
 struct MixerView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
@@ -17,6 +17,9 @@ struct MixerView: View {
 
             ScrollView(.horizontal, showsIndicators: true) {
                 HStack(alignment: .top, spacing: 6) {
+                    ForEach(project.groups) { group in
+                        GroupStrip(group: group)
+                    }
                     ForEach(project.tracks) { track in
                         ChannelStrip(track: track)
                     }
@@ -32,6 +35,64 @@ struct MixerView: View {
             }
         }
         .frame(minWidth: 560, minHeight: 460)
+    }
+}
+
+/// A summing-bus strip: group name and color, volume, mute/solo, and member track names.
+private struct GroupStrip: View {
+    @EnvironmentObject var project: ProjectStore
+    let group: TrackGroup
+
+    private var volumeDB: String {
+        let v = group.volume
+        if v <= 0.0001 { return "−∞" }
+        return String(format: "%+.0f", 20 * log10(v))
+    }
+
+    private var members: [Track] {
+        project.tracks.filter { $0.groupID == group.id }
+    }
+
+    var body: some View {
+        VStack(spacing: 8) {
+            Rectangle().fill(Palette.color(group.colorIndex)).frame(height: 3)
+
+            Text(group.name)
+                .font(.system(size: 11, weight: .semibold))
+                .lineLimit(1).truncationMode(.tail)
+                .frame(width: 84)
+
+            VerticalFader(value: Binding(get: { Double(group.volume) },
+                                         set: { project.setGroupVolume(group, Float($0)) }))
+                .frame(height: 200)
+                .help("Group volume")
+
+            Text("\(volumeDB) dB").font(.system(size: 9)).foregroundStyle(.secondary)
+
+            HStack(spacing: 6) {
+                Toggle("M", isOn: Binding(get: { group.muted },
+                                          set: { _ in project.toggleGroupMute(group) }))
+                    .toggleStyle(.button).controlSize(.mini).help("Mute group")
+                Toggle("S", isOn: Binding(get: { group.soloed },
+                                          set: { _ in project.toggleGroupSolo(group) }))
+                    .toggleStyle(.button).controlSize(.mini).tint(.yellow).help("Solo group")
+            }
+
+            if !members.isEmpty {
+                VStack(alignment: .leading, spacing: 1) {
+                    ForEach(members) { track in
+                        Text(track.name)
+                            .font(.system(size: 8))
+                            .lineLimit(1).truncationMode(.tail)
+                            .frame(width: 84, alignment: .leading)
+                    }
+                }
+                .foregroundStyle(.secondary)
+            }
+        }
+        .padding(8)
+        .frame(width: 100)
+        .background(RoundedRectangle(cornerRadius: 6).fill(Palette.color(group.colorIndex).opacity(0.12)))
     }
 }
 
