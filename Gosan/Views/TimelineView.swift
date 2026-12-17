@@ -1,14 +1,37 @@
 import SwiftUI
 
 /// Pinned track headers on the left; a horizontally-scrolling lane area with a
-/// time ruler and a moving playhead on the right.
+/// time ruler and a moving playhead on the right. During playback the lanes can
+/// scroll to keep the playhead in view.
 struct TimelineView: View {
     @EnvironmentObject var project: ProjectStore
+    /// Stored preference. A manual scroll pauses follow without clearing this.
+    @AppStorage("followPlayhead") private var followPlayhead = true
 
     private let headerWidth: CGFloat = 188
     private let rulerHeight: CGFloat = 26
     private let trackHeight: CGFloat = 96
     private let groupRowHeight: CGFloat = 30
+
+    /// Manual drag or scroll-wheel during playback. Cleared when playback
+    /// starts again, or when Follow is turned back on.
+    @State private var followSuspended = false
+    /// Unspecified until we actually follow, so a stopped timeline never jumps.
+    @State private var laneScroll = ScrollPosition()
+    @State private var laneMinX: CGFloat = 0
+    @State private var laneWidth: CGFloat = 0
+
+    private var followIsOn: Binding<Bool> {
+        Binding(
+            get: { followPlayhead && !followSuspended },
+            set: { enabled in
+                followPlayhead = enabled
+                guard enabled else { return }
+                followSuspended = false
+                keepPlayheadVisible(time: project.currentTime, pps: project.pixelsPerSecond)
+            }
+        )
+    }
 
     private func rowHeight(_ row: TimelineRow) -> CGFloat {
         if case .group = row { return groupRowHeight } else { return trackHeight }
@@ -25,7 +48,17 @@ struct TimelineView: View {
             HStack(spacing: 0) {
                 // Header column (scrolls vertically with the lanes; pinned horizontally)
                 VStack(spacing: 0) {
-                    Color.clear.frame(height: rulerHeight)
+                    HStack(spacing: 0) {
+                        Spacer(minLength: 0)
+                        Toggle("Follow", isOn: followIsOn)
+                            .toggleStyle(.button)
+                            .controlSize(.mini)
+                            .font(.system(size: 10, weight: .medium))
+                            .fixedSize()
+                            .help("Keep the playhead in view while playing")
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: rulerHeight)
                     Divider()
                     ForEach(rows) { row in
                         headerRow(row)
@@ -112,7 +145,69 @@ struct TimelineView: View {
                     }
                     .frame(width: contentWidth, height: lanesHeight, alignment: .topLeading)
                 }
+                .scrollPosition($laneScroll, anchor: .leading)
+                .onScrollGeometryChange(for: LaneViewport.self) { geo in
+                    LaneViewport(minX: geo.visibleRect.minX, width: geo.visibleRect.width)
+                } action: { _, viewport in
+                    laneMinX = viewport.minX
+                    laneWidth = viewport.width
+                }
+                .onChange(of: laneScroll.isPositionedByUser) { _, byUser in
+                    // Drag and scroll-wheel positioning set this; scrollTo does not.
+                    guard byUser, project.isPlaying, followPlayhead else { return }
+                    followSuspended = true
+                }
+                .onScrollPhaseChange { _, phase in
+                    // `.animating` is a programmatic scrollTo. Interacting is a drag
+                    // or scroll wheel; don't pause on `.tracking` (mouse-down, no scroll).
+                    guard phase == .interacting else { return }
+                    guard project.isPlaying, followPlayhead else { return }
+                    followSuspended = true
+                }
+                .onChange(of: project.currentTime) { _, time in
+                    keepPlayheadVisible(time: time, pps: project.pixelsPerSecond)
+                }
+                .onChange(of: project.isPlaying) { _, playing in
+                    guard playing else { return }
+                    followSuspended = false
+                    keepPlayheadVisible(time: project.currentTime, pps: project.pixelsPerSecond)
+                }
+                .onChange(of: project.pixelsPerSecond) { _, pps in
+                    keepPlayheadVisible(time: project.currentTime, pps: pps)
+                }
             }
+        }
+    }
+
+    /// Scrolls only far enough to keep the playhead inside the lanes.
+    /// No-ops when follow is off, paused, or transport is stopped.
+    private func keepPlayheadVisible(time: TimeInterval, pps: Double) {
+        guard followPlayhead, !followSuspended, project.isPlaying else { return }
+        guard laneWidth > 1, pps > 0 else { return }
+
+        let playheadX = CGFloat(time) * pps
+        let inset = min(40, laneWidth * 0.25)
+        let visibleMin = laneMinX
+        let visibleMax = laneMinX + laneWidth
+
+        let rawTarget: CGFloat
+        if playheadX >= visibleMax - inset {
+            rawTarget = playheadX - laneWidth + inset
+        } else if playheadX < visibleMin {
+            rawTarget = playheadX - inset
+        } else {
+            return
+        }
+
+        let contentWidth = max(1, CGFloat(project.totalDuration) * pps)
+        let maxOffset = max(0, contentWidth - laneWidth)
+        let target = min(maxOffset, max(0, rawTarget))
+        guard abs(target - laneMinX) > 0.5 else { return }
+
+        var transaction = Transaction()
+        transaction.disablesAnimations = true
+        withTransaction(transaction) {
+            laneScroll.scrollTo(x: target)
         }
     }
 
@@ -137,6 +232,11 @@ struct TimelineView: View {
             ClipLaneView(track: track, pps: pps)
                 .frame(width: contentWidth, height: trackHeight)
         }
+    }
+
+    private struct LaneViewport: Equatable {
+        var minX: CGFloat
+        var width: CGFloat
     }
 }
 
