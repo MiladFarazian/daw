@@ -2,6 +2,7 @@ import SwiftUI
 
 /// A minimal piano-roll editor for an instrument track: click empty grid to add a
 /// note, click a note to remove it. Pitch on the vertical axis, time on the horizontal.
+/// A velocity lane under the grid shows one bar per note; drag a bar to change velocity.
 struct PianoRollView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
@@ -11,8 +12,11 @@ struct PianoRollView: View {
     private let highPitch = 84         // C6
     private let rowHeight: CGFloat = 16
     private let pps: CGFloat = 120     // pixels per second
+    private let velocityLaneHeight: CGFloat = 88
     @State private var noteBeats = 1.0 // note length in beats (1 = quarter)
     @State private var newVelocity = 100.0
+    /// Horizontal content offset of the note grid, mirrored onto the velocity lane.
+    @State private var rollScrollX: CGFloat = 0
 
     private var track: Track? { project.tracks.first { $0.id == trackID } }
     private var pitches: [Int] { Array((lowPitch...highPitch).reversed()) }   // high pitch on top
@@ -114,6 +118,14 @@ struct PianoRollView: View {
             ScrollView([.vertical, .horizontal]) {
                 grid
             }
+            .onScrollGeometryChange(for: CGFloat.self) { geometry in
+                geometry.visibleRect.minX
+            } action: { _, x in
+                rollScrollX = x
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                velocityLaneInset
+            }
         }
         .frame(minWidth: 740, minHeight: 480)
     }
@@ -147,21 +159,7 @@ struct PianoRollView: View {
             }
 
             // Beat / bar gridlines.
-            Canvas { ctx, size in
-                let beatPx = CGFloat(secPerBeat) * pps
-                guard beatPx > 1 else { return }
-                var beat = 0
-                var x: CGFloat = 0
-                while x <= size.width {
-                    let isBar = beat % max(1, project.beatsPerBar) == 0
-                    var line = Path()
-                    line.move(to: CGPoint(x: x, y: 0)); line.addLine(to: CGPoint(x: x, y: size.height))
-                    ctx.stroke(line, with: .color(.gray.opacity(isBar ? 0.32 : 0.12)), lineWidth: isBar ? 1 : 0.5)
-                    beat += 1; x += beatPx
-                }
-            }
-            .frame(width: contentWidth, height: gridHeight)
-            .allowsHitTesting(false)
+            beatGrid(height: gridHeight)
 
             if let track {
                 ForEach(track.notes) { note in
@@ -178,6 +176,87 @@ struct PianoRollView: View {
     private func rowFill(_ pitch: Int) -> Color {
         if project.scaleLockEnabled && !project.pitchInScale(pitch) { return Color.primary.opacity(0.14) }
         return isBlackKey(pitch) ? Color.primary.opacity(0.06) : Color.clear
+    }
+
+    /// Vertical beat lines shared by the note grid and the velocity lane.
+    private func beatGrid(height: CGFloat) -> some View {
+        Canvas { ctx, size in
+            let beatPx = CGFloat(secPerBeat) * pps
+            guard beatPx > 1 else { return }
+            var beat = 0
+            var x: CGFloat = 0
+            while x <= size.width {
+                let isBar = beat % max(1, project.beatsPerBar) == 0
+                var line = Path()
+                line.move(to: CGPoint(x: x, y: 0)); line.addLine(to: CGPoint(x: x, y: size.height))
+                ctx.stroke(line, with: .color(.gray.opacity(isBar ? 0.32 : 0.12)), lineWidth: isBar ? 1 : 0.5)
+                beat += 1; x += beatPx
+            }
+        }
+        .frame(width: contentWidth, height: height)
+        .allowsHitTesting(false)
+    }
+
+    /// Pinned under the grid. The lane content is shifted by the grid's horizontal
+    /// scroll offset so each bar stays under its note.
+    private var velocityLaneInset: some View {
+        VStack(spacing: 0) {
+            Divider().allowsHitTesting(false)
+            GeometryReader { proxy in
+                velocityLane
+                    .offset(x: -rollScrollX)
+                    .animation(nil, value: rollScrollX)
+                    .frame(width: proxy.size.width, height: proxy.size.height, alignment: .topLeading)
+                    .clipped()
+            }
+            .frame(height: velocityLaneHeight)
+            .overlay(alignment: .topLeading) {
+                Text("Velocity")
+                    .font(.system(size: 9, weight: .medium)).foregroundStyle(.secondary)
+                    .padding(.leading, 6).padding(.top, 3)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .topTrailing) {
+                Text("127")
+                    .font(.system(size: 8)).foregroundStyle(.secondary)
+                    .padding(.trailing, 6).padding(.top, 3)
+                    .allowsHitTesting(false)
+            }
+            .overlay(alignment: .bottomTrailing) {
+                Text("1")
+                    .font(.system(size: 8)).foregroundStyle(.secondary)
+                    .padding(.trailing, 6).padding(.bottom, 2)
+                    .allowsHitTesting(false)
+            }
+        }
+        .background { Rectangle().fill(.bar).allowsHitTesting(false) }
+    }
+
+    private var velocityLane: some View {
+        let height = velocityLaneHeight
+        let notes = (track?.notes ?? []).sorted { lhs, rhs in
+            if lhs.velocity != rhs.velocity { return lhs.velocity > rhs.velocity }
+            return lhs.start < rhs.start
+        }
+        return ZStack(alignment: .topLeading) {
+            beatGrid(height: height)
+            Canvas { ctx, size in
+                for level in [64, 96] {
+                    let y = size.height * (1 - CGFloat(level) / 127)
+                    var line = Path()
+                    line.move(to: CGPoint(x: 0, y: y)); line.addLine(to: CGPoint(x: size.width, y: y))
+                    ctx.stroke(line, with: .color(.gray.opacity(0.28)), lineWidth: 0.5)
+                }
+            }
+            .frame(width: contentWidth, height: height)
+            .allowsHitTesting(false)
+            if let track {
+                ForEach(notes) { note in
+                    VelocityBar(note: note, track: track, pps: pps, laneHeight: height)
+                }
+            }
+        }
+        .frame(width: contentWidth, height: height, alignment: .topLeading)
     }
 
     /// One note: drag the body to move (time + pitch), drag the right edge to resize,
@@ -244,6 +323,81 @@ struct PianoRollView: View {
                     let nd = max(snapSec, (Double((baseW + v.translation.width) / pps) / snapSec).rounded() * snapSec)
                     project.updateNote(note, on: track) { $0.duration = nd }
                     resizeDX = 0
+                }
+        }
+    }
+
+    /// One velocity bar. Height is MIDI velocity 1...127. Dragging vertically previews
+    /// the value and commits through `updateNote` on release (one undo step).
+    private struct VelocityBar: View {
+        @EnvironmentObject var project: ProjectStore
+        let note: MIDINote
+        let track: Track
+        let pps: CGFloat
+        let laneHeight: CGFloat
+        @State private var dragY: CGFloat = 0
+        @State private var dragging = false
+
+        private var baseVelocity: Int { min(127, max(1, note.velocity)) }
+        private var baseX: CGFloat { CGFloat(note.start) * pps }
+        /// Same span as the note above, minus a hairline so neighbors stay distinct.
+        private var barWidth: CGFloat { max(4, max(6, CGFloat(note.duration) * pps) - 1) }
+
+        private var previewVelocity: Int {
+            dragging ? velocity(for: dragY) : baseVelocity
+        }
+
+        private var visualHeight: CGFloat {
+            max(2, laneHeight * CGFloat(previewVelocity) / 127)
+        }
+
+        /// Quiet notes stay grabbable without stretching their displayed height.
+        private var hitHeight: CGFloat { min(laneHeight, max(visualHeight, 12)) }
+
+        var body: some View {
+            RoundedRectangle(cornerRadius: 2)
+                .fill(Color.accentColor.opacity(0.40 + 0.55 * Double(previewVelocity) / 127))
+                .overlay(RoundedRectangle(cornerRadius: 2).stroke(.black.opacity(0.25)))
+                .frame(width: barWidth, height: visualHeight)
+                .frame(width: barWidth, height: hitHeight, alignment: .bottom)
+                .overlay(alignment: .top) {
+                    if dragging {
+                        Text("\(previewVelocity)")
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundStyle(.primary)
+                            .padding(.horizontal, 3)
+                            .background(.bar, in: RoundedRectangle(cornerRadius: 2))
+                            .fixedSize()
+                            .padding(.top, 1)
+                            .allowsHitTesting(false)
+                    }
+                }
+                .contentShape(Rectangle())
+                .offset(x: baseX, y: laneHeight - hitHeight)
+                .zIndex(dragging ? 1 : 0)
+                .gesture(dragGesture)
+                .help("Velocity \(previewVelocity)")
+        }
+
+        private func velocity(for translationY: CGFloat) -> Int {
+            guard laneHeight > 0 else { return baseVelocity }
+            let delta = -Double(translationY) / Double(laneHeight) * 127
+            return min(127, max(1, Int((Double(baseVelocity) + delta).rounded())))
+        }
+
+        private var dragGesture: some Gesture {
+            DragGesture(minimumDistance: 2)
+                .onChanged { value in
+                    dragging = true
+                    dragY = value.translation.height
+                }
+                .onEnded { value in
+                    let v = velocity(for: value.translation.height)
+                    if v != note.velocity {
+                        project.updateNote(note, on: track) { $0.velocity = v }
+                    }
+                    dragY = 0
+                    dragging = false
                 }
         }
     }
