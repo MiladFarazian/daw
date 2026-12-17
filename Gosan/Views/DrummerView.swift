@@ -2,19 +2,67 @@ import SwiftUI
 
 /// The Drummer: dial a groove with a few taste knobs instead of editing notes.
 /// Every change re-generates the drum track, so you audition by ear, not theory.
+/// A fill rewrites the last beat of every 2nd, 4th, or 8th bar into a snare/tom turnaround.
 struct DrummerView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
     let trackID: UUID
 
+    private static let fillChoices = [0, 2, 4, 8]
+
+    @State private var fillEvery = 4
+    @State private var didSyncFill = false
+    @State private var regenerating = false
+
     private var track: Track? { project.tracks.first { $0.id == trackID } }
     private var settings: Binding<DrummerSettings> { $project.drummerSettings }
 
-    private func regen() { if let t = track { project.applyDrummer(on: t) } }
+    /// User edits call `regen`. Syncing the stored interval on appear writes the
+    /// state directly, so it does not.
+    private var fillSelection: Binding<Int> {
+        Binding(
+            get: { fillEvery },
+            set: { fillEvery = $0; regen() }
+        )
+    }
 
-    private var fillLabel: String {
-        settings.wrappedValue.fillEvery == 0 ? "Fills: off"
-            : "Fill every \(settings.wrappedValue.fillEvery) bars"
+    /// Straight groove first (`fillEvery` 0 skips the performance's own fill), then
+    /// rewrite the last beat of every Nth bar. Style, complexity, intensity, and
+    /// swing still shape that groove.
+    private func regen() {
+        guard !regenerating, let t = track else { return }
+        regenerating = true
+        defer { regenerating = false }
+
+        let every = Self.fillChoices.contains(fillEvery) ? fillEvery : 4
+        project.drummerSettings.fillEvery = 0
+        project.applyDrummer(on: t)
+        project.drummerSettings.fillEvery = every
+        guard every >= 2, let fresh = track else { return }
+        applyFill(on: fresh, every: every)
+    }
+
+    /// Retune the hits `drumFillPlan` chose. `updateNote` can change pitch; it cannot
+    /// create another attack, so missing ones are added and stacked extras come off.
+    private func applyFill(on track: Track, every: Int) {
+        let plan = drumFillPlan(notes: track.notes, fillEvery: every,
+                                secPerBar: secPerBar, beatsPerBar: project.beatsPerBar)
+        for edit in plan.edits {
+            guard let note = track.notes.first(where: { $0.id == edit.noteID }) else { continue }
+            project.updateNote(note, on: track) { hit in
+                hit.pitch = edit.pitch
+                hit.velocity = edit.velocity
+            }
+        }
+        for id in plan.removeIDs {
+            guard let note = track.notes.first(where: { $0.id == id }) else { continue }
+            project.deleteNote(note, from: track)
+        }
+        for hit in plan.additions {
+            project.addNote(MIDINote(pitch: hit.pitch, start: hit.start,
+                                     duration: hit.duration, velocity: hit.velocity),
+                            to: track)
+        }
     }
 
     var body: some View {
@@ -35,11 +83,20 @@ struct DrummerView: View {
             knob("Intensity", low: "soft", high: "hard", value: settings.intensity)
             knob("Swing", low: "straight", high: "shuffle", value: settings.swing)
 
-            Stepper(fillLabel, value: settings.fillEvery, in: 0...8)
-                .fixedSize()
-                .onChange(of: project.drummerSettings.fillEvery) { _ in regen() }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Fill every").font(.system(size: 12, weight: .semibold))
+                Picker("Fill every", selection: fillSelection) {
+                    Text("Off").tag(0)
+                    Text("2 bars").tag(2)
+                    Text("4 bars").tag(4)
+                    Text("8 bars").tag(8)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
 
-            GroovePreview(notes: track?.notes ?? [], secPerBar: secPerBar)
+            GroovePreview(notes: track?.notes ?? [], secPerBar: secPerBar,
+                          bars: fillEvery >= 4 ? 4 : 2)
                 .frame(height: 64)
                 .background(RoundedRectangle(cornerRadius: 6).fill(Color.black.opacity(0.06)))
 
@@ -55,6 +112,12 @@ struct DrummerView: View {
         }
         .padding(20)
         .frame(width: 460)
+        .onAppear {
+            guard !didSyncFill else { return }
+            didSyncFill = true
+            let stored = project.drummerSettings.fillEvery
+            fillEvery = Self.fillChoices.contains(stored) ? stored : 4
+        }
     }
 
     private var secPerBar: Double { Double(project.beatsPerBar) * 60.0 / max(1, project.tempo) }
@@ -76,10 +139,11 @@ struct DrummerView: View {
 }
 
 /// A tiny at-a-glance view of the generated groove: rows for kick / snare / hats / other,
-/// dots sized by velocity, over the first two bars.
+/// dots sized by velocity, over the first two bars (four when Fill every is 4 or 8).
 struct GroovePreview: View {
     let notes: [MIDINote]
     let secPerBar: Double
+    var bars: Int = 2
 
     private func row(for pitch: Int) -> Int {
         switch pitch {
@@ -92,7 +156,7 @@ struct GroovePreview: View {
 
     var body: some View {
         Canvas { ctx, size in
-            let span = max(secPerBar * 2, 0.001)     // show two bars
+            let span = max(secPerBar * Double(max(1, bars)), 0.001)
             let rows = 4
             let rowH = size.height / CGFloat(rows)
             // faint row guides
