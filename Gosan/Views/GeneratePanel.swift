@@ -9,6 +9,8 @@ struct GeneratePanel: View {
 
     // --- Describe mode ---
     @State private var text = ""
+    /// JSON array of prompts the user submitted, newest first (key `ahang.promptHistory`).
+    @AppStorage("ahang.promptHistory") private var promptHistoryJSON = "[]"
 
     // --- Shared ---
     @State private var instrumental = true
@@ -37,6 +39,48 @@ struct GeneratePanel: View {
         let tagsEmpty   = customStyleTags.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         let lyricsEmpty = customLyrics.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         return !(tagsEmpty && lyricsEmpty) && !project.isGenerating && !isWritingLyrics
+    }
+
+    private static let promptHistoryLimit = 8
+
+    /// Submitted prompts, newest first. Blank and duplicate entries are dropped.
+    private var promptHistory: [String] {
+        guard let data = promptHistoryJSON.data(using: .utf8),
+              let items = try? JSONDecoder().decode([String].self, from: data) else {
+            return []
+        }
+        var seen = Set<String>()
+        var unique: [String] = []
+        for item in items {
+            let trimmed = item.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, seen.insert(trimmed).inserted else { continue }
+            unique.append(trimmed)
+            if unique.count == Self.promptHistoryLimit { break }
+        }
+        return unique
+    }
+
+    /// Remember a prompt the user actually submitted. Trims whitespace, keeps a single
+    /// copy, and leaves the newest at the front.
+    private func rememberSubmittedPrompt(_ raw: String) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        var items = promptHistory.filter { $0 != trimmed }
+        items.insert(trimmed, at: 0)
+        if items.count > Self.promptHistoryLimit {
+            items = Array(items.prefix(Self.promptHistoryLimit))
+        }
+        guard let data = try? JSONEncoder().encode(items),
+              let json = String(data: data, encoding: .utf8) else { return }
+        promptHistoryJSON = json
+    }
+
+    /// Custom generate has no describe-box. Style tags are the vibe prompt; lyrics
+    /// are kept only when the user submitted no style.
+    private func submittedPrompt(for req: CustomGenerateRequest) -> String {
+        let tags = req.styleTags.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !tags.isEmpty { return tags }
+        return req.lyrics
     }
 
     private var sidecarColor: Color {
@@ -145,6 +189,22 @@ struct GeneratePanel: View {
         Text("Describe the vibe — instruments, mood, genre, tempo. Your taste, their horsepower.")
             .font(.caption).foregroundStyle(.secondary)
 
+        if !promptHistory.isEmpty {
+            HStack {
+                Menu("Recent prompts") {
+                    ForEach(promptHistory, id: \.self) { saved in
+                        Button(saved.replacingOccurrences(of: "\n", with: " ")) {
+                            text = saved
+                        }
+                    }
+                }
+                .font(.caption)
+                .fixedSize()
+                .help("Fills the prompt. Does not generate.")
+                Spacer()
+            }
+        }
+
         TextEditor(text: $text)
             .font(.body)
             .frame(height: 78)
@@ -159,7 +219,10 @@ struct GeneratePanel: View {
         }
 
         HStack(spacing: 10) {
-            Button { project.generate(prompt) } label: {
+            Button {
+                rememberSubmittedPrompt(prompt.text)
+                project.generate(prompt)
+            } label: {
                 Label("Generate", systemImage: "sparkles")
             }
             .buttonStyle(.borderedProminent)
@@ -302,6 +365,7 @@ struct GeneratePanel: View {
                         instrumental: instrumental,
                         model: customModel
                     )
+                    rememberSubmittedPrompt(submittedPrompt(for: req))
                     project.generateCustom(req)
                 } label: {
                     Label("Generate", systemImage: "sparkles")
