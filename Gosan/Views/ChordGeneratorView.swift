@@ -1,6 +1,7 @@
 import SwiftUI
 
 /// Generate a diatonic chord progression onto an instrument track.
+/// When the track already has chords, voice leading can smooth the top note.
 struct ChordGeneratorView: View {
     @EnvironmentObject var project: ProjectStore
     @Environment(\.dismiss) private var dismiss
@@ -22,6 +23,7 @@ struct ChordGeneratorView: View {
     ]
 
     private var track: Track? { project.tracks.first { $0.id == trackID } }
+    private var hasChords: Bool { (track?.notes.count ?? 0) >= 2 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 14) {
@@ -45,6 +47,13 @@ struct ChordGeneratorView: View {
             Text("One chord per bar at the current tempo/time signature. Replaces the track's notes.")
                 .font(.caption).foregroundStyle(.secondary)
 
+            if hasChords {
+                Text("Voice leading keeps each chord's top note close to the previous one.")
+                    .font(.caption).foregroundStyle(.secondary)
+                Button("Voice leading") { applyVoiceLeading() }
+                    .buttonStyle(.bordered)
+            }
+
             HStack {
                 Button("Generate") {
                     if let track {
@@ -61,5 +70,21 @@ struct ChordGeneratorView: View {
         }
         .padding(20)
         .frame(width: 440)
+    }
+
+    /// Rewrite each existing chord into the inversion closest to the one before it.
+    private func applyVoiceLeading() {
+        guard let track, track.notes.count >= 2 else { return }
+        let notes = track.notes
+        let pitches = voiceLead(notes.map {
+            (pitch: $0.pitch, start: $0.start, duration: $0.duration, velocity: $0.velocity)
+        })
+        guard pitches.count == notes.count else { return }
+        var changed = false
+        for (note, pitch) in zip(notes, pitches) where pitch != note.pitch {
+            changed = true
+            project.updateNote(note, on: track) { $0.pitch = min(127, max(0, pitch)) }
+        }
+        if changed { dismiss() }
     }
 }
