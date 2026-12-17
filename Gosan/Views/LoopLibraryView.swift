@@ -11,6 +11,9 @@ struct LoopLibraryView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var importing = false
+    @State private var query = ""
+
+    private var visibleLoops: [LoopEntry] { loops.matching(query) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -33,9 +36,18 @@ struct LoopLibraryView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding()
             } else {
-                List {
-                    ForEach(loops.loops) { loop in
-                        LoopRow(loop: loop)
+                LoopNameFilter(query: $query)
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 8)
+                if visibleLoops.isEmpty {
+                    Text("No matching loops")
+                        .font(.callout).foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    List {
+                        ForEach(visibleLoops) { loop in
+                            LoopRow(loop: loop)
+                        }
                     }
                 }
             }
@@ -54,6 +66,9 @@ struct LoopBrowserPanel: View {
     @EnvironmentObject var preview: PreviewPlayer
     @AppStorage("fitLoopTempo") private var fitTempo = true
     @State private var importing = false
+    @State private var query = ""
+
+    private var visibleLoops: [LoopEntry] { loops.matching(query) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -69,6 +84,11 @@ struct LoopBrowserPanel: View {
             Toggle("Fit loops to project tempo", isOn: $fitTempo)
                 .toggleStyle(.checkbox).font(.caption)
                 .padding(.horizontal, 10).padding(.bottom, 6)
+            if !loops.loops.isEmpty {
+                LoopNameFilter(query: $query)
+                    .padding(.horizontal, 10)
+                    .padding(.bottom, 8)
+            }
             Divider()
 
             if loops.loops.isEmpty {
@@ -80,9 +100,14 @@ struct LoopBrowserPanel: View {
                         .font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity).padding()
+            } else if visibleLoops.isEmpty {
+                Text("No matching loops")
+                    .font(.subheadline).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .padding()
             } else {
                 List {
-                    ForEach(loops.loops) { LoopRow(loop: $0) }
+                    ForEach(visibleLoops) { LoopRow(loop: $0) }
                 }
             }
 
@@ -137,5 +162,25 @@ private struct LoopRow: View {
         .contentShape(Rectangle())
         // Drag the underlying file onto a track lane (lanes accept URL drops).
         .draggable(loops.url(for: loop) ?? URL(fileURLWithPath: "/dev/null"))
+    }
+}
+
+/// Name filter shared by the library sheet and the docked browser.
+/// Each parent keeps its own query, so the two lists filter independently.
+private struct LoopNameFilter: View {
+    @Binding var query: String
+
+    var body: some View {
+        HStack(spacing: 6) {
+            Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
+            TextField("Filter by name", text: $query)
+                .textFieldStyle(.roundedBorder)
+            if !query.isEmpty {
+                Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                    .buttonStyle(.borderless)
+                    .foregroundStyle(.secondary)
+                    .help("Show every loop")
+            }
+        }
     }
 }

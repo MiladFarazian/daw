@@ -38,6 +38,13 @@ final class LoopLibrary: ObservableObject {
 
     func url(for loop: LoopEntry) -> URL? { try? Self.loopsDir().appendingPathComponent(loop.file) }
 
+    /// Loops whose name contains `query`, case-insensitive. A blank query returns every loop.
+    func matching(_ query: String) -> [LoopEntry] {
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !needle.isEmpty else { return loops }
+        return loops.filter { $0.name.localizedCaseInsensitiveContains(needle) }
+    }
+
     /// Copy a source audio file into the library as a new loop.
     @discardableResult
     func addLoop(from source: URL, name: String? = nil, bpm: Int? = nil) -> LoopEntry? {
